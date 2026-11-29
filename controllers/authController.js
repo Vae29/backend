@@ -22,6 +22,7 @@ import { crearSesion, verificarSesion, cerrarSesion, obtenerSesionesActivas } fr
 import { JWT_CONFIG } from '../config/jwt.js';
 
 const generateResetCode = () => String(randomInt(100000, 1000000));
+const isValidEmail = (email) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
 const isDuplicateUserEmail = (error) =>
   error?.code === '23505' && error?.constraint === 'uq_usuario_correo';
 
@@ -129,7 +130,7 @@ export async function requestPasswordReset(req, res) {
   try {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : ''
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    if (!isValidEmail(email)) {
       return res.status(400).json({
         success: false,
         message: 'Ingresa un correo electrónico válido.',
@@ -149,7 +150,7 @@ export async function requestPasswordReset(req, res) {
 
     const resetToken = await createPasswordResetToken(usuario.id, code, expiresAt)
     resetTokenId = resetToken.id
-    const emailSent = await sendResetCodeEmail(usuario.email, code)
+    const emailSent = await sendResetCodeEmail(usuario.correoRecuperacion || usuario.email, code)
     if (!emailSent) {
       await invalidatePasswordResetToken(resetTokenId)
       return res.status(503).json({
@@ -207,14 +208,14 @@ export async function requestUserPasswordReset(req, res) {
       userName: usuario.nombre,
       reason: motivo || 'El administrador solicitó el envío de un código de recuperación.',
     });
-    const emailSent = await sendResetCodeEmail(usuario.email, code);
+    const emailSent = await sendResetCodeEmail(usuario.correoRecuperacion || usuario.email, code);
     if (!emailSent) {
       throw new Error('No se pudo enviar el código de recuperación.');
     }
 
     return res.json({
       success: true,
-      message: 'Se envió un código al correo registrado. El usuario debe elegir su nueva contraseña desde “Olvidé mi contraseña”.',
+      message: 'Se envió un código al correo de recuperación del usuario. Para validarlo, ingrese en “Olvidé mi contraseña” el correo con el que inicia sesión.',
     });
   } catch (error) {
     if (resetTokenId) {
@@ -244,8 +245,8 @@ export async function verifyResetCode(req, res) {
       })
     }
 
-    const valid = await verifyPasswordResetCode(email, code)
-    if (!valid) {
+    const verification = await verifyPasswordResetCode(email, code)
+    if (!verification) {
       return res.status(400).json({
         success: false,
         message: 'Código inválido, expirado o con demasiados intentos. Solicita uno nuevo.',
@@ -254,6 +255,7 @@ export async function verifyResetCode(req, res) {
 
     res.json({
       success: true,
+      data: { loginEmail: verification.loginEmail },
       message: 'Código válido. Elige una contraseña nueva.',
     })
   } catch (error) {
@@ -309,7 +311,17 @@ export async function recoverPassword(req, res) {
 
 export async function createUserController(req, res) {
   try {
-    const { nombre, apellidos, correo, contraseña, rol, fincas = [], cultivos = [], modulos } = req.body
+    const {
+      nombre,
+      apellidos,
+      correo,
+      correoRecuperacion,
+      contraseña,
+      rol,
+      fincas = [],
+      cultivos = [],
+      modulos,
+    } = req.body
 
     if (!nombre || !apellidos || !correo || !rol || typeof contraseña !== 'string' || contraseña.length < 8) {
       return res.status(400).json({
@@ -347,11 +359,22 @@ export async function createUserController(req, res) {
       .join(' ')
 
     const cleanCorreo = correo.trim().toLowerCase()
+    const cleanCorreoRecuperacion = typeof correoRecuperacion === 'string' && correoRecuperacion.trim()
+      ? correoRecuperacion.trim().toLowerCase()
+      : cleanCorreo
+
+    if (!isValidEmail(cleanCorreoRecuperacion)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Ingresa un correo de recuperación válido.',
+      })
+    }
 
     const nuevoUsuario = await createUser({
       nombre: cleanNombre,
       apellidos: cleanApellidos,
       correo: cleanCorreo,
+      correoRecuperacion: cleanCorreoRecuperacion,
       contraseña: await bcrypt.hash(contraseña, 12),
       rol,
       fincas,
@@ -364,6 +387,7 @@ export async function createUserController(req, res) {
       nombre: nuevoUsuario.primer_nombre,
       apellidos: nuevoUsuario.primer_apellido,
       email: nuevoUsuario.email,
+      correoRecuperacion: nuevoUsuario.correoRecuperacion,
       rol: Number(nuevoUsuario.rol) === 1 ? 'Administrador' : 'Trabajador',
       fincas,
       cultivos,
@@ -399,7 +423,7 @@ export async function createUserController(req, res) {
 export async function updateUserController(req, res) {
   try {
     const { id } = req.params
-    const { nombre, apellidos, correo, rol, fincas = [], cultivos = [], modulos } = req.body
+    const { nombre, apellidos, correo, correoRecuperacion, rol, fincas = [], cultivos = [], modulos } = req.body
 
     if (!nombre || !apellidos || !correo || !rol) {
       return res.status(400).json({
@@ -436,11 +460,23 @@ export async function updateUserController(req, res) {
       .join(' ')
 
     const cleanCorreo = correo.trim().toLowerCase()
+    const hasRecoveryEmail = Object.hasOwn(req.body, 'correoRecuperacion')
+    const cleanCorreoRecuperacion = hasRecoveryEmail && typeof correoRecuperacion === 'string'
+      ? correoRecuperacion.trim().toLowerCase()
+      : undefined
+
+    if (hasRecoveryEmail && !isValidEmail(cleanCorreoRecuperacion || '')) {
+      return res.status(400).json({
+        success: false,
+        message: 'Ingresa un correo de recuperación válido.',
+      })
+    }
 
     const updatedUser = await updateUser(id, {
       nombre: cleanNombre,
       apellidos: cleanApellidos,
       correo: cleanCorreo,
+      ...(hasRecoveryEmail ? { correoRecuperacion: cleanCorreoRecuperacion } : {}),
       rol,
       fincas,
       cultivos,
@@ -459,6 +495,7 @@ export async function updateUserController(req, res) {
       nombre: updatedUser.primer_nombre,
       apellidos: updatedUser.primer_apellido,
       email: updatedUser.email,
+      correoRecuperacion: updatedUser.correoRecuperacion,
       rol: Number(updatedUser.rol) === 1 ? 'Administrador' : 'Trabajador',
       fincas,
       cultivos,
@@ -577,6 +614,7 @@ export async function getAllUsers(req, res) {
       nombre: usuario.primer_nombre,
       apellidos: usuario.primer_apellido,
       email: usuario.email,
+      correoRecuperacion: usuario.correoRecuperacion,
       rol: Number(usuario.rol) === 1 ? 'Administrador' : 'Trabajador',
       estado_registro: usuario.estado_registro,
       fincas: usuario.fincas || [],

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import nodemailer from 'nodemailer';
 import pool from '../config/db.js';
@@ -7,7 +8,9 @@ import {
   createUserController,
   getAllUsers,
   requestPasswordReset,
+  requestUserPasswordReset,
   updateUserController,
+  verifyResetCode,
 } from '../controllers/authController.js';
 
 function createResponse() {
@@ -43,9 +46,16 @@ test('password reset invalidates its code when email delivery fails', async (t) 
   });
 
   let tokenInvalidated = false;
+  let sentRecipient;
   t.mock.method(pool, 'query', async (sql) => {
-    if (/FROM usuario WHERE correo/.test(sql)) {
-      return { rows: [{ id: 8, email: 'user@example.com' }] };
+    if (/FROM public\.usuario u/.test(sql) && /correo_recuperacion/.test(sql)) {
+      return {
+        rows: [{
+          id: 8,
+          email: 'user@example.com',
+          correoRecuperacion: 'personal@example.com',
+        }],
+      };
     }
     if (/FROM public\.configuracion_correo/.test(sql)) {
       const error = new Error('config table missing');
@@ -72,7 +82,8 @@ test('password reset invalidates its code when email delivery fails', async (t) 
     release() {},
   }));
   t.mock.method(nodemailer, 'createTransport', () => ({
-    async sendMail() {
+    async sendMail(message) {
+      sentRecipient = message.to;
       throw new Error('simulated SMTP outage');
     },
   }));
@@ -84,6 +95,98 @@ test('password reset invalidates its code when email delivery fails', async (t) 
   assert.equal(response.statusCode, 503);
   assert.equal(response.body.success, false);
   assert.equal(tokenInvalidated, true);
+  assert.equal(sentRecipient, 'personal@example.com');
+});
+
+test('recovery-email verification returns the account login identifier', async (t) => {
+  const code = '123456';
+  const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+  let tokenLookup;
+  t.mock.method(pool, 'connect', async () => ({
+    async query(sql, values) {
+      if (/SELECT t\.id, t\.id_usuario/.test(sql)) {
+        tokenLookup = { sql, values };
+        return {
+          rows: [{
+            id: 42,
+            id_usuario: 8,
+            code: codeHash,
+            failed_attempts: 0,
+            login_email: 'admin@prueba.com',
+          }],
+        };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  }));
+
+  const response = createResponse();
+  await verifyResetCode({ body: { email: 'personal@example.com', code } }, response);
+
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.body.data, { loginEmail: 'admin@prueba.com' });
+  assert.deepEqual(tokenLookup.values, ['personal@example.com']);
+  assert.match(tokenLookup.sql, /correo_recuperacion/);
+});
+
+test('admin-triggered reset sends the code to the recovery email', async (t) => {
+  const smtpNames = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS', 'SMTP_FROM'];
+  const previousSmtp = Object.fromEntries(smtpNames.map((name) => [name, process.env[name]]));
+  Object.assign(process.env, {
+    SMTP_HOST: 'smtp.example.com',
+    SMTP_PORT: '465',
+    SMTP_USER: 'admin@example.com',
+    SMTP_PASS: 'application-password',
+    SMTP_FROM: 'admin@example.com',
+  });
+  t.after(() => {
+    for (const name of smtpNames) {
+      if (previousSmtp[name] === undefined) delete process.env[name];
+      else process.env[name] = previousSmtp[name];
+    }
+  });
+
+  let sentRecipient;
+  t.mock.method(pool, 'query', async (sql) => {
+    if (/FROM public\.usuario u/.test(sql)) {
+      return {
+        rows: [{
+          id: 8,
+          email: 'admin@prueba.com',
+          correoRecuperacion: 'personal@example.com',
+          nombre: 'Admin Usuario',
+        }],
+      };
+    }
+    if (/fn_auditoria_registrar_evento/.test(sql)) return { rows: [{ id: 12 }] };
+    if (/FROM public\.configuracion_correo/.test(sql) || /UPDATE public\.configuracion_correo/.test(sql)) {
+      const error = new Error('config table missing');
+      error.code = '42P01';
+      throw error;
+    }
+    return { rows: [] };
+  });
+  t.mock.method(pool, 'connect', async () => ({
+    async query(sql) {
+      if (/INSERT INTO password_reset_tokens/.test(sql)) return { rows: [{ id: 42 }] };
+      return { rows: [] };
+    },
+    release() {},
+  }));
+  t.mock.method(nodemailer, 'createTransport', () => ({
+    async sendMail(message) {
+      sentRecipient = message.to;
+      return {};
+    },
+  }));
+  t.mock.method(console, 'error', () => {});
+
+  const response = createResponse();
+  await requestUserPasswordReset({ params: { id: '8' }, body: {} }, response);
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(sentRecipient, 'personal@example.com');
 });
 
 test('new user password is hashed and never returned to the admin client', async (t) => {
@@ -125,8 +228,9 @@ test('new user password is hashed and never returned to the admin client', async
   }, response);
 
   assert.equal(response.statusCode, 201);
-  assert.match(insertValues[3], /^\$2[aby]\$12\$/);
-  assert.equal(await bcrypt.compare('clave-inicial-segura', insertValues[3]), true);
+  assert.equal(insertValues[3], 'nueva@example.com');
+  assert.match(insertValues[4], /^\$2[aby]\$12\$/);
+  assert.equal(await bcrypt.compare('clave-inicial-segura', insertValues[4]), true);
   assert.equal(Object.hasOwn(response.body.data, 'password'), false);
   assert.equal(Object.hasOwn(response.body.data, 'contraseña'), false);
   assert.deepEqual(moduleValues[1], ['costos']);
@@ -177,6 +281,41 @@ test('user creation rejects an empty module selection', async (t) => {
 
   assert.equal(response.statusCode, 400);
   assert.match(response.body.message, /Selecciona al menos un módulo/);
+});
+
+test('user create and update reject invalid recovery addresses before saving', async (t) => {
+  t.mock.method(pool, 'query', async () => {
+    throw new Error('Invalid recovery email must not be persisted');
+  });
+
+  const createResult = createResponse();
+  await createUserController({
+    body: {
+      nombre: 'Nueva',
+      apellidos: 'Cuenta',
+      correo: 'nueva@example.com',
+      correoRecuperacion: 'no-es-correo',
+      contraseña: 'clave-inicial-segura',
+      rol: 'trabajador',
+    },
+  }, createResult);
+
+  const updateResult = createResponse();
+  await updateUserController({
+    params: { id: '8' },
+    body: {
+      nombre: 'Usuario',
+      apellidos: 'Editado',
+      correo: 'usuario@example.com',
+      correoRecuperacion: '',
+      rol: 'trabajador',
+    },
+  }, updateResult);
+
+  assert.equal(createResult.statusCode, 400);
+  assert.equal(updateResult.statusCode, 400);
+  assert.match(createResult.body.message, /correo de recuperación válido/);
+  assert.match(updateResult.body.message, /correo de recuperación válido/);
 });
 
 test('user creation accepts an inventory-only module assignment', async (t) => {
@@ -261,6 +400,7 @@ test('admin user listing omits password hashes even if a model row contains one'
       email: 'nueva@example.com',
       primer_nombre: 'Nueva',
       primer_apellido: 'Cuenta',
+      correoRecuperacion: 'personal@example.com',
       rol: 2,
       password: '$2b$12$hash',
       fincas: [],
@@ -278,6 +418,7 @@ test('admin user listing omits password hashes even if a model row contains one'
   assert.equal(Object.hasOwn(response.body.data[0], 'password'), false);
   assert.equal(Object.hasOwn(response.body.data[0], 'contraseña'), false);
   assert.deepEqual(response.body.data[0].modulos, ['inventario']);
+  assert.equal(response.body.data[0].correoRecuperacion, 'personal@example.com');
 });
 
 test('admin can update a user module assignment', async (t) => {

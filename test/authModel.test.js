@@ -1,8 +1,16 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import crypto from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import pool from '../config/db.js';
-import { createUser, fetchAllUsers, findUserByCredentials, updateUser } from '../models/authModel.js';
+import {
+  createUser,
+  fetchAllUsers,
+  findUserByCredentials,
+  findUserByEmail,
+  updateUser,
+  verifyPasswordResetCode,
+} from '../models/authModel.js';
 
 test('login lookup only returns users assigned to the costos module', async () => {
   const originalQuery = pool.query;
@@ -88,10 +96,72 @@ test('user listing includes users assigned to either supported module', async ()
     assert.match(queries[0].query, /um\.id_usuario = u\.id_usuario/);
     assert.match(queries[0].query, /m\.nombre IN \('costos', 'inventario'\)/);
     assert.match(queries[0].query, /array_agg\(m\.nombre ORDER BY m\.nombre\)/);
+    assert.match(queries[0].query, /correo_recuperacion/);
     assert.doesNotMatch(queries[0].query, /contraseña|password/i);
   } finally {
     pool.query = originalQuery;
   }
+});
+
+test('password reset lookup keeps the login email and returns the recovery destination', async (t) => {
+  const queries = [];
+  t.mock.method(pool, 'query', async (sql, params) => {
+    queries.push({ sql, params });
+    return { rows: [{ id: 8, email: 'admin@prueba.com', correoRecuperacion: 'personal@example.com' }] };
+  });
+
+  const byLogin = await findUserByEmail(' ADMIN@PRUEBA.COM ');
+  const byRecovery = await findUserByEmail(' PERSONAL@example.com ');
+
+  assert.deepEqual(queries.map(({ params }) => params), [['admin@prueba.com'], ['personal@example.com']]);
+  assert.match(queries[0].sql, /COALESCE\(NULLIF\(u\.correo_recuperacion/);
+  assert.match(queries[0].sql, /SELECT COUNT\(\*\)/);
+  assert.equal(byLogin.email, 'admin@prueba.com');
+  assert.equal(byLogin.correoRecuperacion, 'personal@example.com');
+  assert.equal(byRecovery.email, 'admin@prueba.com');
+});
+
+test('ambiguous recovery address is not assigned to an arbitrary account', async (t) => {
+  let query;
+  t.mock.method(pool, 'query', async (sql) => {
+    query = sql;
+    return { rows: [] };
+  });
+
+  assert.equal(await findUserByEmail('shared@example.com'), null);
+  assert.match(query, /SELECT COUNT\(\*\)/);
+});
+
+test('a recovery address can verify its unique account and returns the login identifier', async (t) => {
+  const code = '123456';
+  const codeHash = crypto.createHash('sha256').update(code).digest('hex');
+  const statements = [];
+  t.mock.method(pool, 'connect', async () => ({
+    async query(sql, values) {
+      statements.push({ sql, values });
+      if (/SELECT t\.id, t\.id_usuario/.test(sql)) {
+        return {
+          rows: [{
+            id: 42,
+            id_usuario: 8,
+            code: codeHash,
+            failed_attempts: 0,
+            login_email: 'admin@prueba.com',
+          }],
+        };
+      }
+      return { rows: [] };
+    },
+    release() {},
+  }));
+
+  const verification = await verifyPasswordResetCode('personal@example.com', code);
+  const tokenLookup = statements.find(({ sql }) => /SELECT t\.id, t\.id_usuario/.test(sql));
+
+  assert.equal(verification.loginEmail, 'admin@prueba.com');
+  assert.deepEqual(tokenLookup.values, ['personal@example.com']);
+  assert.match(tokenLookup.sql, /correo_recuperacion/);
+  assert.match(tokenLookup.sql, /SELECT COUNT\(\*\)/);
 });
 
 test('createUser persists the selected module memberships', async (t) => {
@@ -111,12 +181,16 @@ test('createUser persists the selected module memberships', async (t) => {
     nombre: 'Nueva',
     apellidos: 'Cuenta',
     correo: 'nueva@example.com',
+    correoRecuperacion: 'personal@example.com',
     contraseña: 'hashed',
     rol: 'trabajador',
     modulos: ['costos', 'inventario'],
   });
 
   const moduleInsert = queries.find(({ query }) => /INSERT INTO usuario_modulos/.test(query));
+  const userInsert = queries.find(({ query }) => /INSERT INTO usuario \(/.test(query));
+  assert.match(userInsert.query, /correo_recuperacion/);
+  assert.equal(userInsert.params[3], 'personal@example.com');
   assert.deepEqual(moduleInsert.params, [8, ['costos', 'inventario']]);
   assert.deepEqual(user.modulos, ['costos', 'inventario']);
 });
@@ -141,6 +215,7 @@ test('updateUser replaces module memberships and returns the saved modules', asy
     nombre: 'Editado',
     apellidos: 'Usuario',
     correo: 'editado@example.com',
+    correoRecuperacion: 'personal@example.com',
     rol: 'trabajador',
     fincas: [],
     cultivos: [],
@@ -150,6 +225,9 @@ test('updateUser replaces module memberships and returns the saved modules', asy
   assert.deepEqual(user.modulos, ['costos']);
   const deleteModules = queries.find(({ query }) => /DELETE FROM usuario_modulos/.test(query));
   const insertModules = queries.find(({ query }) => /INSERT INTO usuario_modulos/.test(query));
+  const updateQuery = queries.find(({ query }) => /UPDATE usuario/.test(query));
+  assert.match(updateQuery.query, /correo_recuperacion = COALESCE/);
+  assert.equal(updateQuery.params[4], 'personal@example.com');
   assert.match(deleteModules.query, /m\.nombre IN \('costos', 'inventario'\)/);
   assert.deepEqual(deleteModules.params, [8]);
   assert.deepEqual(insertModules.params, [8, ['costos']]);

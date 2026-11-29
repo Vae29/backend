@@ -23,6 +23,15 @@ en **Configuración avanzada**.
 
 El flujo de recuperación requiere `migrations/001-password-reset-token-security.sql` para limitar intentos y guardar los códigos de forma segura. Para auditar las solicitudes de restablecimiento hechas por un administrador, aplica también `migrations/006-auditoria-restablecimiento-password.up.sql` después del esquema base de auditoría.
 
+Para separar el correo usado para iniciar sesión del destino de recuperación,
+aplica `migrations/008-correo-recuperacion-usuario.up.sql`. Después, configura
+el campo **Correo de recuperación** en cada usuario desde el panel de
+administración. El formulario de recuperación se identifica por el correo de
+inicio de sesión; el código se entrega en el correo de recuperación. El backend
+también acepta ese destino como identificador solo si corresponde a una única
+cuenta activa. Si todavía no hay uno configurado, se usa el correo de inicio de
+sesión como destino.
+
 La pantalla necesita la tabla `public.configuracion_correo`. La migración
 propuesta es `migrations/004-configuracion-correo.up.sql`; su archivo de reversa
 es `migrations/004-configuracion-correo.down.sql`. Ninguna de las dos se ejecuta

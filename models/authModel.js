@@ -3,6 +3,11 @@ import bcrypt from 'bcryptjs';
 import crypto from 'crypto';
 import { toDatabaseRegistroState } from '../utils/registroEstado.js';
 
+function resetEmailMatch(userAlias) {
+  return `(LOWER(BTRIM(${userAlias}.correo)) = $1
+    OR LOWER(BTRIM(COALESCE(NULLIF(${userAlias}.correo_recuperacion, ''), ${userAlias}.correo))) = $1)`
+}
+
 async function migrateLegacyPasswordHash(userId, oldPassword, ipAddress) {
   const client = await pool.connect();
   try {
@@ -88,8 +93,21 @@ export async function findUserByCredentials(email, password, ipAddress = null) {
 }
 
 export async function findUserByEmail(email) {
+  const userEmailMatch = resetEmailMatch('u')
+  const uniqueEmailMatch = resetEmailMatch('matched')
   const result = await pool.query(
-    'SELECT id_usuario AS id, correo AS email, primer_nombre AS nombre, primer_apellido AS apellidos, id_roles AS rol FROM usuario WHERE correo = $1 AND estado_registro = 1',
+    `SELECT u.id_usuario AS id, u.correo AS email,
+            COALESCE(NULLIF(u.correo_recuperacion, ''), u.correo) AS "correoRecuperacion",
+            u.primer_nombre AS nombre, u.primer_apellido AS apellidos, u.id_roles AS rol
+     FROM public.usuario u
+     WHERE u.estado_registro = 1
+       AND ${userEmailMatch}
+       AND (
+         SELECT COUNT(*)
+         FROM public.usuario matched
+         WHERE matched.estado_registro = 1
+           AND ${uniqueEmailMatch}
+       ) = 1`,
     [email.toLowerCase().trim()]
   );
   return result.rows[0] || null;
@@ -100,6 +118,7 @@ export async function fetchAllUsers(estado = 'ACTIVO') {
     `SELECT
       u.id_usuario AS id,
       u.correo AS email,
+      COALESCE(NULLIF(u.correo_recuperacion, ''), u.correo) AS "correoRecuperacion",
       u.primer_nombre,
       u.primer_apellido,
       u.id_roles AS rol,
@@ -132,6 +151,7 @@ export async function createUser({
   nombre,
   apellidos,
   correo,
+  correoRecuperacion = correo,
   contraseña,
   rol,
   fincas = [],
@@ -140,11 +160,12 @@ export async function createUser({
 }) {
   const roleId = rol === 'administrador' ? 1 : 2
   const result = await pool.query(
-    `INSERT INTO usuario (primer_nombre, primer_apellido, correo, "contraseña", id_roles, estado_registro)
-     VALUES ($1, $2, $3, $4, $5, 1)
-     RETURNING id_usuario AS id, correo AS email, primer_nombre, primer_apellido,
+    `INSERT INTO usuario (primer_nombre, primer_apellido, correo, correo_recuperacion, "contraseña", id_roles, estado_registro)
+     VALUES ($1, $2, $3, $4, $5, $6, 1)
+     RETURNING id_usuario AS id, correo AS email,
+               correo_recuperacion AS "correoRecuperacion", primer_nombre, primer_apellido,
                id_roles AS rol, 'ACTIVO'::text AS estado_registro`,
-    [nombre, apellidos, correo, contraseña, roleId]
+    [nombre, apellidos, correo, correoRecuperacion, contraseña, roleId]
   )
   
   const userId = result.rows[0].id;
@@ -182,16 +203,28 @@ export async function createUser({
   return { ...result.rows[0], modulos }
 }
 
-export async function updateUser(id, { nombre, apellidos, correo, rol, fincas = [], cultivos = [], modulos }) {
+export async function updateUser(id, {
+  nombre,
+  apellidos,
+  correo,
+  correoRecuperacion,
+  rol,
+  fincas = [],
+  cultivos = [],
+  modulos,
+}) {
   const roleId = rol === 'administrador' ? 1 : 2
   const result = await pool.query(
     `UPDATE usuario
-     SET primer_nombre = $1, primer_apellido = $2, correo = $3, id_roles = $4
-     WHERE id_usuario = $5
-     RETURNING id_usuario AS id, correo AS email, primer_nombre, primer_apellido,
+     SET primer_nombre = $1, primer_apellido = $2, correo = $3, id_roles = $4,
+         correo_recuperacion = COALESCE($5, correo_recuperacion)
+     WHERE id_usuario = $6
+     RETURNING id_usuario AS id, correo AS email,
+               COALESCE(NULLIF(correo_recuperacion, ''), correo) AS "correoRecuperacion",
+               primer_nombre, primer_apellido,
                id_roles AS rol,
                CASE WHEN estado_registro = 1 THEN 'ACTIVO' ELSE 'DESACTIVADO' END AS estado_registro`,
-    [nombre, apellidos, correo, roleId, id]
+    [nombre, apellidos, correo, roleId, correoRecuperacion ?? null, id]
   )
   
   // Actualizar fincas asignadas
@@ -307,6 +340,7 @@ export async function createPasswordResetToken(userId, code, expiresAt) {
 export async function findActiveCostUserById(userId) {
   const result = await pool.query(
     `SELECT u.id_usuario AS id, u.correo AS email,
+            COALESCE(NULLIF(u.correo_recuperacion, ''), u.correo) AS "correoRecuperacion",
             concat_ws(' ', u.primer_nombre, u.primer_apellido) AS nombre
      FROM public.usuario u
      WHERE u.id_usuario = $1
@@ -367,12 +401,20 @@ function resetCodeMatches(storedHash, code) {
 }
 
 async function findCurrentResetToken(client, email) {
+  const userEmailMatch = resetEmailMatch('u')
+  const uniqueEmailMatch = resetEmailMatch('matched')
   const result = await client.query(
-    `SELECT t.id, t.id_usuario, t.code, t.failed_attempts
+    `SELECT t.id, t.id_usuario, t.code, t.failed_attempts, u.correo AS login_email
      FROM password_reset_tokens t
      JOIN usuario u ON u.id_usuario = t.id_usuario
-     WHERE LOWER(u.correo) = $1
+     WHERE ${userEmailMatch}
        AND u.estado_registro = 1
+       AND (
+         SELECT COUNT(*)
+         FROM public.usuario matched
+         WHERE matched.estado_registro = 1
+           AND ${uniqueEmailMatch}
+       ) = 1
        AND t.used = false
        AND t.expires_at > NOW()
        AND t.failed_attempts < 5
@@ -400,17 +442,17 @@ export async function verifyPasswordResetCode(email, code) {
     const token = await findCurrentResetToken(client, email);
     if (!token) {
       await client.query('COMMIT');
-      return false;
+      return null;
     }
 
     if (!resetCodeMatches(token.code, code)) {
       await recordResetCodeAttempt(client, token.id);
       await client.query('COMMIT');
-      return false;
+      return null;
     }
 
     await client.query('COMMIT');
-    return true;
+    return { loginEmail: token.login_email };
   } catch (error) {
     await client.query('ROLLBACK');
     throw error;

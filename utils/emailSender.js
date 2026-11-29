@@ -12,6 +12,14 @@ import {
 
 const smtpTimeoutMs = 15000;
 
+export function wasRecipientAcceptedBySmtp(acceptedRecipients, recipient) {
+  const expectedRecipient = String(recipient || '').trim().replace(/^<|>$/g, '').toLowerCase();
+  return Array.isArray(acceptedRecipients) && acceptedRecipients.some(
+    (acceptedRecipient) =>
+      String(acceptedRecipient).trim().replace(/^<|>$/g, '').toLowerCase() === expectedRecipient
+  );
+}
+
 function createTransporter(settings) {
   return nodemailer.createTransport({
     host: settings.host,
@@ -39,8 +47,8 @@ export async function sendResetCodeEmail(to, code) {
     await deliver(settings, {
       to,
       subject: 'Código de recuperación de AgroGestión',
-      text: `Tu código de recuperación es: ${code}\n\nNo compartas este código con nadie. Expira en 5 minutos.`,
-      html: `<p>Tu código de recuperación es: <strong>${code}</strong></p><p>No compartas este código con nadie. Expira en 5 minutos.</p>`,
+      text: `Tu código de recuperación es: ${code}\n\nEn la pantalla de recuperación, ingresa el correo con el que solicitaste el código. No compartas este código con nadie. Expira en 5 minutos.`,
+      html: `<p>Tu código de recuperación es: <strong>${code}</strong></p><p>En la pantalla de recuperación, ingresa el correo con el que solicitaste el código. No compartas este código con nadie. Expira en 5 minutos.</p>`,
     });
     await recordEmailDeliverySuccess(settings.source);
     return true;
@@ -77,14 +85,19 @@ export async function sendConfiguredTestEmail({ to, userId, ip }) {
 
   if (settings) {
     try {
-      await deliver(settings, {
+      const deliveryInfo = await deliver(settings, {
         to,
         subject: 'Prueba de configuración de correo - AgroGestión',
         text: 'Este es un correo de prueba de la configuración de correo de AgroGestión.',
         html: '<p>Este es un correo de prueba de la configuración de correo de AgroGestión.</p>',
       });
-      success = true;
-      statusCode = 200;
+      if (wasRecipientAcceptedBySmtp(deliveryInfo.accepted, to)) {
+        success = true;
+        statusCode = 200;
+      } else {
+        errorMessage = 'El servidor SMTP no confirmó la aceptación del correo destinatario.';
+        storedErrorMessage = errorMessage;
+      }
     } catch (error) {
       errorMessage = translateEmailError(error);
       storedErrorMessage = emailStatusError(error);
@@ -111,6 +124,8 @@ export async function sendConfiguredTestEmail({ to, userId, ip }) {
   return {
     success,
     statusCode,
-    message: success ? 'Correo de prueba enviado correctamente.' : errorMessage,
+    message: success
+      ? `El servidor SMTP aceptó el mensaje para ${to}. Si no aparece, revisa correo no deseado o spam.`
+      : errorMessage,
   };
 }
