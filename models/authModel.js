@@ -63,10 +63,11 @@ export async function findUserByCredentials(email, password, ipAddress = null) {
         AND u.estado_registro = 1
         AND EXISTS (
           SELECT 1
-            FROM usuario_modulos um
-            JOIN modulos m ON m.id_modulo = um.id_modulo
+            FROM usuario_modulo um
+            JOIN modulo m ON m.idmodulo = um.idmodulo
            WHERE um.id_usuario = u.id_usuario
-             AND m.nombre = 'costos'
+             AND lower(btrim(m.codigo)) = 'costos'
+             AND m.estado_registro = 1
         )`,
     [email.toLowerCase().trim()]
   );
@@ -126,20 +127,22 @@ export async function fetchAllUsers(estado = 'ACTIVO') {
       COALESCE((SELECT array_agg(idfinca) FROM usuario_finca uf WHERE uf.id_usuario = u.id_usuario), ARRAY[]::integer[]) AS fincas,
       COALESCE((SELECT array_agg(idcultivo) FROM usuario_cultivo uc WHERE uc.id_usuario = u.id_usuario), ARRAY[]::integer[]) AS cultivos,
       COALESCE((
-        SELECT array_agg(m.nombre ORDER BY m.nombre)
-        FROM usuario_modulos um
-        JOIN modulos m ON m.id_modulo = um.id_modulo
+        SELECT array_agg(DISTINCT lower(btrim(m.codigo)) ORDER BY lower(btrim(m.codigo)))
+        FROM usuario_modulo um
+        JOIN modulo m ON m.idmodulo = um.idmodulo
         WHERE um.id_usuario = u.id_usuario
-          AND m.nombre IN ('costos', 'inventario')
-      ), ARRAY[]::varchar[]) AS modulos
+          AND lower(btrim(m.codigo)) IN ('costos', 'inventario')
+          AND m.estado_registro = 1
+      ), ARRAY[]::text[]) AS modulos
     FROM usuario u
     WHERE u.estado_registro = $1
       AND EXISTS (
         SELECT 1
-          FROM usuario_modulos um
-          JOIN modulos m ON m.id_modulo = um.id_modulo
+          FROM usuario_modulo um
+          JOIN modulo m ON m.idmodulo = um.idmodulo
          WHERE um.id_usuario = u.id_usuario
-           AND m.nombre IN ('costos', 'inventario')
+           AND lower(btrim(m.codigo)) IN ('costos', 'inventario')
+           AND m.estado_registro = 1
       )
     ORDER BY u.id_usuario`,
     [toDatabaseRegistroState(estado)]
@@ -171,15 +174,16 @@ export async function createUser({
   const userId = result.rows[0].id;
 
   const moduleAssignments = await pool.query(
-    `INSERT INTO usuario_modulos (id_usuario, id_modulo)
-     SELECT $1, m.id_modulo
-     FROM modulos m
-     WHERE m.nombre = ANY($2::text[])
-     RETURNING id_modulo`,
+    `INSERT INTO usuario_modulo (id_usuario, idmodulo)
+     SELECT $1, m.idmodulo
+     FROM modulo m
+     WHERE lower(btrim(m.codigo)) = ANY($2::text[])
+       AND m.estado_registro = 1
+     RETURNING idmodulo`,
     [userId, modulos]
   )
   if (moduleAssignments.rows.length !== modulos.length) {
-    const error = new Error('El catálogo public.modulos no contiene todos los módulos solicitados.')
+    const error = new Error('El catálogo public.modulo no contiene todos los módulos solicitados.')
     error.code = 'MODULE_CATALOG_INCOMPLETE'
     throw error
   }
@@ -212,21 +216,33 @@ export async function updateUser(id, {
   fincas = [],
   cultivos = [],
   modulos,
+  passwordHash,
 }) {
   const roleId = rol === 'administrador' ? 1 : 2
   const result = await pool.query(
     `UPDATE usuario
      SET primer_nombre = $1, primer_apellido = $2, correo = $3, id_roles = $4,
-         correo_recuperacion = COALESCE($5, correo_recuperacion)
+         correo_recuperacion = COALESCE($5, correo_recuperacion),
+         "contraseña" = COALESCE($7, "contraseña")
      WHERE id_usuario = $6
      RETURNING id_usuario AS id, correo AS email,
                COALESCE(NULLIF(correo_recuperacion, ''), correo) AS "correoRecuperacion",
                primer_nombre, primer_apellido,
                id_roles AS rol,
                CASE WHEN estado_registro = 1 THEN 'ACTIVO' ELSE 'DESACTIVADO' END AS estado_registro`,
-    [nombre, apellidos, correo, roleId, correoRecuperacion ?? null, id]
+    [nombre, apellidos, correo, roleId, correoRecuperacion ?? null, id, passwordHash ?? null]
   )
-  
+
+  // Si el administrador cambió la contraseña, se cierran las sesiones abiertas del usuario.
+  if (passwordHash && result.rows[0]) {
+    await pool.query(
+      `UPDATE public.sesiones
+       SET activa = false, fecha_cierre = NOW()
+       WHERE id_usuario = $1 AND activa = true`,
+      [id]
+    )
+  }
+
   // Actualizar fincas asignadas
   if (fincas !== undefined) {
     await pool.query(
@@ -259,34 +275,36 @@ export async function updateUser(id, {
 
   if (modulos !== undefined) {
     await pool.query(
-      `DELETE FROM usuario_modulos um
-       USING modulos m
+      `DELETE FROM usuario_modulo um
+       USING modulo m
        WHERE um.id_usuario = $1
-         AND um.id_modulo = m.id_modulo
-         AND m.nombre IN ('costos', 'inventario')`,
+         AND um.idmodulo = m.idmodulo
+         AND lower(btrim(m.codigo)) IN ('costos', 'inventario')`,
       [id]
     )
     const moduleAssignments = await pool.query(
-      `INSERT INTO usuario_modulos (id_usuario, id_modulo)
-       SELECT $1, m.id_modulo
-       FROM modulos m
-       WHERE m.nombre = ANY($2::text[])
-       RETURNING id_modulo`,
+      `INSERT INTO usuario_modulo (id_usuario, idmodulo)
+       SELECT $1, m.idmodulo
+       FROM modulo m
+       WHERE lower(btrim(m.codigo)) = ANY($2::text[])
+         AND m.estado_registro = 1
+       RETURNING idmodulo`,
       [id, modulos]
     )
     if (moduleAssignments.rows.length !== modulos.length) {
-      const error = new Error('El catálogo public.modulos no contiene todos los módulos solicitados.')
+      const error = new Error('El catálogo public.modulo no contiene todos los módulos solicitados.')
       error.code = 'MODULE_CATALOG_INCOMPLETE'
       throw error
     }
   }
 
   const moduleResult = await pool.query(
-    `SELECT COALESCE(array_agg(m.nombre ORDER BY m.nombre), ARRAY[]::varchar[]) AS modulos
-     FROM usuario_modulos um
-     JOIN modulos m ON m.id_modulo = um.id_modulo
+    `SELECT COALESCE(array_agg(DISTINCT lower(btrim(m.codigo)) ORDER BY lower(btrim(m.codigo))), ARRAY[]::text[]) AS modulos
+     FROM usuario_modulo um
+     JOIN modulo m ON m.idmodulo = um.idmodulo
      WHERE um.id_usuario = $1
-       AND m.nombre IN ('costos', 'inventario')`,
+       AND lower(btrim(m.codigo)) IN ('costos', 'inventario')
+       AND m.estado_registro = 1`,
     [id]
   )
 
@@ -347,9 +365,11 @@ export async function findActiveCostUserById(userId) {
        AND u.estado_registro = 1
        AND EXISTS (
          SELECT 1
-         FROM public.usuario_modulos um
-         JOIN public.modulos m ON m.id_modulo = um.id_modulo
-         WHERE um.id_usuario = u.id_usuario AND m.nombre = 'costos'
+         FROM public.usuario_modulo um
+         JOIN public.modulo m ON m.idmodulo = um.idmodulo
+         WHERE um.id_usuario = u.id_usuario
+           AND lower(btrim(m.codigo)) = 'costos'
+           AND m.estado_registro = 1
        )`,
     [userId]
   );

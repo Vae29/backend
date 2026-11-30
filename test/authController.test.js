@@ -193,9 +193,9 @@ test('new user password is hashed and never returned to the admin client', async
   let insertValues;
   let moduleValues;
   t.mock.method(pool, 'query', async (sql, values) => {
-    if (/INSERT INTO usuario_modulos/.test(sql)) {
+    if (/INSERT INTO usuario_modulo \(/.test(sql)) {
       moduleValues = values;
-      return { rows: [{ id_modulo: 3 }] };
+      return { rows: [{ idmodulo: 3 }] };
     }
     if (/INSERT INTO usuario/.test(sql)) {
       insertValues = values;
@@ -321,9 +321,9 @@ test('user create and update reject invalid recovery addresses before saving', a
 test('user creation accepts an inventory-only module assignment', async (t) => {
   let assignedModules;
   t.mock.method(pool, 'query', async (sql, values) => {
-    if (/INSERT INTO usuario_modulos/.test(sql)) {
+    if (/INSERT INTO usuario_modulo \(/.test(sql)) {
       assignedModules = values[1];
-      return { rows: [{ id_modulo: 2 }] };
+      return { rows: [{ idmodulo: 2 }] };
     }
     if (/INSERT INTO usuario \(/.test(sql)) {
       return {
@@ -360,7 +360,7 @@ test('user creation accepts an inventory-only module assignment', async (t) => {
 
 test('user creation explains when the selected module is missing from the catalog', async (t) => {
   t.mock.method(pool, 'query', async (sql) => {
-    if (/INSERT INTO usuario_modulos/.test(sql)) return { rows: [] };
+    if (/INSERT INTO usuario_modulo \(/.test(sql)) return { rows: [] };
     if (/INSERT INTO usuario \(/.test(sql)) {
       return {
         rows: [{
@@ -424,9 +424,9 @@ test('admin user listing omits password hashes even if a model row contains one'
 test('admin can update a user module assignment', async (t) => {
   const moduleInsert = [];
   t.mock.method(pool, 'query', async (sql, values) => {
-    if (/INSERT INTO usuario_modulos/.test(sql)) {
+    if (/INSERT INTO usuario_modulo \(/.test(sql)) {
       moduleInsert.push(values);
-      return { rows: [{ id_modulo: 2 }] };
+      return { rows: [{ idmodulo: 2 }] };
     }
     if (/UPDATE usuario/.test(sql)) {
       return {
@@ -440,7 +440,7 @@ test('admin can update a user module assignment', async (t) => {
         }],
       };
     }
-    if (/SELECT COALESCE\(array_agg\(m\.nombre/.test(sql)) {
+    if (/SELECT COALESCE\(array_agg\(DISTINCT lower\(btrim\(m\.codigo/.test(sql)) {
       return { rows: [{ modulos: ['inventario'] }] };
     }
     return { rows: [] };
@@ -462,6 +462,98 @@ test('admin can update a user module assignment', async (t) => {
   assert.equal(response.statusCode, 200);
   assert.deepEqual(moduleInsert[0], ['8', ['inventario']]);
   assert.deepEqual(response.body.data.modulos, ['inventario']);
+});
+
+test('admin can set a new password while editing a user', async (t) => {
+  const queries = [];
+  t.mock.method(pool, 'query', async (sql, values) => {
+    queries.push({ sql, values });
+    if (/UPDATE usuario/.test(sql)) {
+      return {
+        rows: [{
+          id: 8,
+          email: 'valery@example.com',
+          primer_nombre: 'Valery',
+          primer_apellido: 'Usuario',
+          rol: 2,
+          estado_registro: 'ACTIVO',
+        }],
+      };
+    }
+    if (/SELECT COALESCE\(array_agg/.test(sql)) return { rows: [{ modulos: ['costos'] }] };
+    return { rows: [] };
+  });
+
+  const response = createResponse();
+  await updateUserController({
+    params: { id: '8' },
+    body: {
+      nombre: 'Valery',
+      apellidos: 'Usuario',
+      correo: 'valery@example.com',
+      rol: 'trabajador',
+      nuevaContraseña: 'valery999',
+    },
+  }, response);
+
+  assert.equal(response.statusCode, 200);
+  const update = queries.find(({ sql }) => /UPDATE usuario/.test(sql));
+  const savedHash = update.values[6];
+  assert.match(savedHash, /^\$2[aby]\$/);
+  assert.equal(await bcrypt.compare('valery999', savedHash), true);
+  assert.equal(JSON.stringify(response.body).includes('valery999'), false);
+  assert.equal(JSON.stringify(response.body).includes(savedHash), false);
+  const closeSessions = queries.find(({ sql }) => /UPDATE public\.sesiones/.test(sql));
+  assert.deepEqual(closeSessions.values, ['8']);
+});
+
+test('user edit without a new password keeps the current one and open sessions', async (t) => {
+  const queries = [];
+  t.mock.method(pool, 'query', async (sql, values) => {
+    queries.push({ sql, values });
+    if (/UPDATE usuario/.test(sql)) {
+      return { rows: [{ id: 8, email: 'valery@example.com', primer_nombre: 'Valery', primer_apellido: 'Usuario', rol: 2 }] };
+    }
+    if (/SELECT COALESCE\(array_agg/.test(sql)) return { rows: [{ modulos: ['costos'] }] };
+    return { rows: [] };
+  });
+
+  const response = createResponse();
+  await updateUserController({
+    params: { id: '8' },
+    body: {
+      nombre: 'Valery',
+      apellidos: 'Usuario',
+      correo: 'valery@example.com',
+      rol: 'trabajador',
+      nuevaContraseña: '',
+    },
+  }, response);
+
+  assert.equal(response.statusCode, 200);
+  const update = queries.find(({ sql }) => /UPDATE usuario/.test(sql));
+  assert.equal(update.values[6], null);
+  assert.equal(queries.some(({ sql }) => /UPDATE public\.sesiones/.test(sql)), false);
+});
+
+test('user edit rejects a new password shorter than 8 characters', async (t) => {
+  const queryMock = t.mock.method(pool, 'query', async () => ({ rows: [] }));
+
+  const response = createResponse();
+  await updateUserController({
+    params: { id: '8' },
+    body: {
+      nombre: 'Valery',
+      apellidos: 'Usuario',
+      correo: 'valery@example.com',
+      rol: 'trabajador',
+      nuevaContraseña: 'corta',
+    },
+  }, response);
+
+  assert.equal(response.statusCode, 400);
+  assert.match(response.body.message, /al menos 8 caracteres/);
+  assert.equal(queryMock.mock.callCount(), 0);
 });
 
 test('user update returns a clear conflict when the email belongs to another user', async (t) => {
@@ -491,7 +583,7 @@ test('user update returns a clear conflict when the email belongs to another use
 
 test('user update explains when a selected module is missing from the catalog', async (t) => {
   t.mock.method(pool, 'query', async (sql) => {
-    if (/INSERT INTO usuario_modulos/.test(sql)) return { rows: [] };
+    if (/INSERT INTO usuario_modulo \(/.test(sql)) return { rows: [] };
     if (/UPDATE usuario/.test(sql)) {
       return {
         rows: [{

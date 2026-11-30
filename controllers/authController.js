@@ -424,11 +424,21 @@ export async function updateUserController(req, res) {
   try {
     const { id } = req.params
     const { nombre, apellidos, correo, correoRecuperacion, rol, fincas = [], cultivos = [], modulos } = req.body
+    const nuevaContraseña = req.body['nuevaContraseña']
 
     if (!nombre || !apellidos || !correo || !rol) {
       return res.status(400).json({
         success: false,
         message: 'Todos los campos son requeridos',
+      })
+    }
+
+    // Contraseña nueva opcional: vacía o ausente = no se cambia.
+    const cambiaContraseña = nuevaContraseña !== undefined && nuevaContraseña !== null && nuevaContraseña !== ''
+    if (cambiaContraseña && (typeof nuevaContraseña !== 'string' || nuevaContraseña.length < 8)) {
+      return res.status(400).json({
+        success: false,
+        message: 'La nueva contraseña debe tener al menos 8 caracteres.',
       })
     }
 
@@ -481,6 +491,7 @@ export async function updateUserController(req, res) {
       fincas,
       cultivos,
       ...(modulos === undefined ? {} : { modulos: [...new Set(modulos)] }),
+      ...(cambiaContraseña ? { passwordHash: await bcrypt.hash(nuevaContraseña, 12) } : {}),
     })
 
     if (!updatedUser) {

@@ -33,6 +33,9 @@ function sendLifecycleConflict(res, error, fallback) {
   return true
 }
 
+const CULTIVO_OTRA_FINCA_MSG =
+  'El cultivo no pertenece a la finca seleccionada. Cambia a la finca del cultivo para usar sus salidas de inventario.';
+
 async function canAccessInventoryCrop(user, fincaId, cultivoId) {
   const role = String(user?.role || '').trim().toLowerCase();
   if (['admin', 'administrador', '1'].includes(role)) return true;
@@ -297,7 +300,11 @@ export async function getAvailableKardexOutputs(req, res) {
         message: 'No tienes permiso para consultar inventario de este cultivo.',
       });
     }
-    const data = await costeoModel.getAvailableKardexOutputs(fincaId, cultivoId);
+    // Solo se muestran salidas de la finca del cultivo (la finca seleccionada).
+    if (!await costeoModel.cultivoPerteneceAFinca(fincaId, cultivoId)) {
+      return res.status(409).json({ success: false, message: CULTIVO_OTRA_FINCA_MSG });
+    }
+    const data = await costeoModel.getAvailableKardexOutputs(fincaId);
     return res.json({ success: true, data });
   } catch (error) {
     return sendError(res, error, 'No se pudieron consultar las salidas disponibles de Kardex.');
@@ -331,6 +338,9 @@ export async function postInventoryConsumption(req, res) {
         success: false,
         message: 'No tienes permiso para registrar consumos en este cultivo.',
       });
+    }
+    if (!await costeoModel.cultivoPerteneceAFinca(fincaId, cropId)) {
+      return res.status(409).json({ success: false, message: CULTIVO_OTRA_FINCA_MSG });
     }
     const data = await costeoModel.registerInventoryConsumption({
       userId,

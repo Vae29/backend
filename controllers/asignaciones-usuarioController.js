@@ -1,4 +1,4 @@
-import { fetchAllFincas, fetchCultivosEnProceso, fetchCultivosPorFinca, fetchCultivoDetalleById, fetchCostosPorFinca, fetchCategoriasCosto, fetchSubcategoriasPorCategoria, fetchEstadosPago, fetchEtapaEnProcesoPorCultivo, validateCultivoCanAddCosto, validateActiveEtapaForCultivo, createCosto, updateCosto, deleteCostoById, fetchTiposCultivo, fetchEstados, fetchEstadoById, createCultivo, updateCultivo, fetchCultivosPorUsuario, fetchFincasPorUsuario, deleteOrDeactivateEtapaById, deleteCultivoById, changeCultivoState, changeCostoState, changeEtapaState, changeCosechaState, fetchEtapasPorCultivo, fetchAllEtapasCatalog, validateEtapaAllowedForCultivo, validateEtapaAllowedForEtapaCultivo, finalizeEtapaEnProceso, createEtapaParaCultivo, updateEtapaParaCultivo, fetchCosechasPorCultivo, fetchUnidadesMedida, fetchTiposPrecio, validateCultivoCanAddCosecha, createCosecha, updateCosecha, deleteCosechaById } from '../models/asinaciones-usuarioModel.js';
+import { fetchAllFincas, fetchCultivosEnProceso, fetchCultivosPorFinca, fetchCultivoDetalleById, fetchCostosPorFinca, fetchCategoriasCosto, fetchSubcategoriasPorCategoria, fetchEstadosPago, fetchEtapaEnProcesoPorCultivo, validateCultivoCanAddCosto, validateActiveEtapaForCultivo, createCosto, updateCosto, deleteCostoById, fetchTiposCultivo, fetchEstados, fetchEstadoById, createCultivo, updateCultivo, fetchCultivosPorUsuario, fetchFincasPorUsuario, deleteOrDeactivateEtapaById, deleteCultivoById, changeCultivoState, changeCostoState, changeEtapaState, changeCosechaState, fetchEtapasPorCultivo, fetchAllEtapasCatalog, validateEtapaAllowedForCultivo, validateEtapaAllowedForEtapaCultivo, finalizeEtapaEnProceso, createEtapaParaCultivo, updateEtapaParaCultivo, fetchCosechasPorCultivo, fetchUnidadesMedida, fetchTiposPrecio, validateCultivoCanAddCosecha, createCosecha, updateCosecha, deleteCosechaById, fetchCultivoLifecycle, fetchCultivoIdByEtapaCultivo, finalizeAllEtapasDeCultivo } from '../models/asinaciones-usuarioModel.js';
 import { parseCurrencyValue, parseQuantityValue } from '../utils/currency.js'
 
 function sendLifecycleConflict(error, res) {
@@ -16,6 +16,27 @@ function sendLifecycleConflict(error, res) {
     message: error.message || 'El estado del cultivo no permite esta operación.',
   })
   return true
+}
+
+const CULTIVO_CERRADO_MSG =
+  'Solo los cultivos En proceso admiten nuevas etapas, costos y cosechas.'
+
+// Responde 404/409 y devuelve true si el cultivo no admite registros nuevos.
+async function rejectIfCultivoCerrado(idcultivo, res) {
+  const cultivo = await fetchCultivoLifecycle(idcultivo)
+  if (!cultivo) {
+    res.status(404).json({ success: false, message: 'Cultivo no encontrado' })
+    return true
+  }
+  if (!cultivo.activo || !cultivo.en_proceso) {
+    const situacion = cultivo.activo ? `está "${cultivo.estado}"` : 'está archivado'
+    res.status(409).json({
+      success: false,
+      message: `No se pueden agregar registros porque el cultivo ${situacion}. ${CULTIVO_CERRADO_MSG}`,
+    })
+    return true
+  }
+  return false
 }
 
 export async function getFincas(req, res) {
@@ -355,6 +376,8 @@ export async function postCosecha(req, res) {
       })
     }
 
+    if (await rejectIfCultivoCerrado(cultivoId, res)) return
+
     const etapaActiva = await validateCultivoCanAddCosecha(cultivoId)
     if (!etapaActiva) {
       return res.status(400).json({
@@ -488,6 +511,7 @@ export async function postEtapaPorCultivo(req, res) {
     if (!idetapa) {
       return res.status(400).json({ success: false, message: 'ID de etapa requerido' })
     }
+    if (await rejectIfCultivoCerrado(cultivoId, res)) return
     const etapaPermitida = await validateEtapaAllowedForCultivo(cultivoId, Number(idetapa))
     if (!etapaPermitida) {
       return res.status(400).json({
@@ -519,6 +543,24 @@ export async function putEtapaPorCultivo(req, res) {
     }
 
     const { idetapa, descripcion, idestado, forceFinalize, forceEnProceso } = req.body
+
+    // En un cultivo que no está En proceso las etapas permanecen finalizadas.
+    if (forceEnProceso || idestado !== undefined) {
+      const idcultivo = await fetchCultivoIdByEtapaCultivo(etapaId)
+      if (!idcultivo) {
+        return res.status(404).json({ success: false, message: 'Etapa no encontrada' })
+      }
+      const cultivo = await fetchCultivoLifecycle(idcultivo)
+      const estadoEtapa = idestado !== undefined ? await fetchEstadoById(Number(idestado)) : null
+      const reabre = Boolean(forceEnProceso) ||
+        (idestado !== undefined && String(estadoEtapa || '').trim().toLowerCase() !== 'finalizado')
+      if (cultivo && (!cultivo.activo || !cultivo.en_proceso) && reabre) {
+        return res.status(409).json({
+          success: false,
+          message: `Las etapas de un cultivo que no está En proceso permanecen finalizadas. ${CULTIVO_CERRADO_MSG}`,
+        })
+      }
+    }
     if (idetapa !== undefined) {
       const etapaPermitida = await validateEtapaAllowedForEtapaCultivo(etapaId, Number(idetapa))
       if (!etapaPermitida) {
@@ -641,10 +683,12 @@ export async function postCosto(req, res) {
       })
     }
 
+    if (parsedIdcultivo !== null && await rejectIfCultivoCerrado(parsedIdcultivo, res)) return
+
     if (parsedIdcultivo !== null && !idetapa_cultivo) {
       return res.status(400).json({
         success: false,
-        message: 'No puede registrar el costo porque el cultivo no tiene una etapa activa en proceso con activo:true.',
+        message: 'No puede registrar el costo porque el cultivo no tiene una etapa En proceso.',
       })
     }
 
@@ -653,7 +697,7 @@ export async function postCosto(req, res) {
       if (!etapaResult) {
         return res.status(400).json({
           success: false,
-          message: 'No puede registrar el costo porque la etapa seleccionada no es una etapa activa en proceso con activo:true.',
+          message: 'No puede registrar el costo porque la etapa seleccionada no está En proceso.',
         })
       }
     }
@@ -797,8 +841,16 @@ export async function putCultivo(req, res) {
       fecha_inicio: fecha_inicio || null,
       fecha_final,
     });
+    if (!updated) {
+      return res.status(404).json({ success: false, message: 'Cultivo no encontrado' });
+    }
 
-    res.json({ success: true, data: updated });
+    // Si el cultivo deja de estar En proceso, todas sus etapas quedan Finalizado.
+    const etapasFinalizadas = estadoLower !== 'en proceso'
+      ? await finalizeAllEtapasDeCultivo(cultivoId)
+      : [];
+
+    res.json({ success: true, data: { ...updated, etapasFinalizadas: etapasFinalizadas.length } });
   } catch (error) {
     console.error('Error en putCultivo:', error);
     if (sendLifecycleConflict(error, res)) return

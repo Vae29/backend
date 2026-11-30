@@ -675,6 +675,45 @@ export async function fetchEstadoById(idestado) {
   }
 }
 
+// Estado del cultivo para decidir si admite registros nuevos.
+// Solo un cultivo activo y "En proceso" admite etapas, costos y cosechas nuevas.
+export async function fetchCultivoLifecycle(idcultivo) {
+  const result = await pool.query(
+    `SELECT c.idcultivo AS id,
+            c.estado_registro = 1 AS activo,
+            estado.nombre AS estado,
+            lower(btrim(estado.nombre)) = 'en proceso' AS en_proceso
+     FROM cultivo c
+     JOIN estado_cultivo estado ON estado.idestadocultivo = c.idestadocultivo
+     WHERE c.idcultivo = $1`,
+    [idcultivo]
+  );
+  return result.rows[0] || null;
+}
+
+export async function fetchCultivoIdByEtapaCultivo(idetapacultivo) {
+  const result = await pool.query(
+    'SELECT idcultivo FROM etapa_cultivo WHERE idetapacultivo = $1',
+    [idetapacultivo]
+  );
+  return result.rows[0]?.idcultivo ?? null;
+}
+
+// Cuando el cultivo deja de estar "En proceso", todas sus etapas quedan "Finalizado".
+export async function finalizeAllEtapasDeCultivo(idcultivo) {
+  const finalizadoId = await getCultivoStatusId('Finalizado');
+  const result = await pool.query(
+    `UPDATE etapa_cultivo
+     SET idestadocultivo = $1,
+         fecha_final = COALESCE(fecha_final, CURRENT_DATE)
+     WHERE idcultivo = $2
+       AND idestadocultivo IS DISTINCT FROM $1
+     RETURNING idetapacultivo AS id`,
+    [finalizadoId, idcultivo]
+  );
+  return result.rows.map((row) => row.id);
+}
+
 export async function updateCultivo(idcultivo, { nombre, idtipocultivo, idestado, fecha_inicio, fecha_final = null }) {
   try {
     const result = await pool.query(
@@ -682,7 +721,7 @@ export async function updateCultivo(idcultivo, { nombre, idtipocultivo, idestado
        SET nombre = $1,
            idtipocultivo = $2,
            idestadocultivo = $3,
-           fecha_inicio = $4,
+           fecha_inicio = COALESCE($4, fecha_inicio),
            fecha_final = $5
        WHERE idcultivo = $6
        RETURNING idcultivo AS id, nombre, idfinca, idtipocultivo,
@@ -809,7 +848,7 @@ export async function fetchEtapaEnProcesoPorCultivo(idcultivo) {
          ON estadoCultivo.idestadocultivo = c.idestadocultivo
        WHERE ec.idcultivo = $1
          AND lower(btrim(estado.nombre)) = 'en proceso'
-         AND lower(btrim(estadoCultivo.nombre)) <> 'finalizado'
+         AND lower(btrim(estadoCultivo.nombre)) = 'en proceso'
          AND c.estado_registro = 1
          AND ec.estado_registro = 1
        LIMIT 1`,
@@ -883,7 +922,7 @@ export async function validateCultivoCanAddCosecha(idcultivo) {
          ON estadoCultivo.idestadocultivo = c.idestadocultivo
        WHERE ec.idcultivo = $1
          AND lower(btrim(estado.nombre)) = 'en proceso'
-         AND lower(btrim(estadoCultivo.nombre)) <> 'finalizado'
+         AND lower(btrim(estadoCultivo.nombre)) = 'en proceso'
          AND c.estado_registro = 1
          AND ec.estado_registro = 1
          AND LOWER(et.nombre_etapa) = LOWER('Cosecha')
@@ -1075,7 +1114,7 @@ export async function validateActiveEtapaForCultivo(idetapacultivo, idcultivo) {
          AND lower(btrim(estado.nombre)) = 'en proceso'
          AND ec.estado_registro = 1
          AND c.estado_registro = 1
-         AND lower(btrim(estadoCultivo.nombre)) <> 'finalizado'
+         AND lower(btrim(estadoCultivo.nombre)) = 'en proceso'
          ${typeStageCondition}
        LIMIT 1`,
       [idetapacultivo, idcultivo]

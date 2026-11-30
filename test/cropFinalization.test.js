@@ -21,7 +21,7 @@ test('adding an etapa checks the crop lifecycle status without relying on its ID
   assert.match(queries[1], /lower\(btrim\(estadoCultivo\.nombre\)\) <> 'finalizado'/)
 })
 
-test('harvest and cost validations reject stages on finalized crops', async (t) => {
+test('harvest and cost validations only accept stages of crops En Proceso', async (t) => {
   const queries = []
   t.mock.method(pool, 'query', async (query) => {
     queries.push(query)
@@ -33,6 +33,6 @@ test('harvest and cost validations reject stages on finalized crops', async (t) 
 
   assert.equal(await validateCultivoCanAddCosecha(8), null)
   assert.equal(await validateActiveEtapaForCultivo(12, 8), false)
-  assert.match(queries[0], /lower\(btrim\(estadoCultivo\.nombre\)\) <> 'finalizado'/)
-  assert.match(queries[2], /lower\(btrim\(estadoCultivo\.nombre\)\) <> 'finalizado'/)
+  assert.match(queries[0], /lower\(btrim\(estadoCultivo\.nombre\)\) = 'en proceso'/)
+  assert.match(queries[2], /lower\(btrim\(estadoCultivo\.nombre\)\) = 'en proceso'/)
 })

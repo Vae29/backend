@@ -13,7 +13,8 @@ test('audit detail is restricted to public Costos entities and binds its ID sepa
   assert.equal(await getAuditEvent(17), null);
   assert.match(captured.sql, /a\.id_auditoria = \$3/);
   assert.doesNotMatch(captured.sql, /inventario\.|turismo\./);
-  assert.deepEqual(captured.values[0], ['CULTIVOS', 'COSTOS', 'COSECHAS', 'COSTEO', 'USUARIOS']);
+  assert.deepEqual(captured.values[0], ['FINCAS', 'CULTIVOS', 'COSTOS', 'COSECHAS', 'COSTEO', 'USUARIOS']);
+  assert.ok(captured.values[1].includes('finca'));
   assert.equal(captured.values[2], 17);
 });
 
@@ -106,4 +107,25 @@ test('audit list shows the crop name for crop and crop-stage records', async (t)
   assert.deepEqual(result.eventos.map((event) => event.cultivo), ['Tomate', 'Pimentón']);
   assert.equal(Object.hasOwn(result.eventos[0], 'valoresNuevos'), false);
   assert.deepEqual(calls[3].values, [[7, 8]]);
+});
+
+test('audit only shows events made by users of the costos module', async (t) => {
+  const calls = [];
+  t.mock.method(pool, 'query', async (sql, values) => {
+    calls.push({ sql, values });
+    if (/COUNT\(\*\)/.test(sql)) return { rows: [{ total: 0 }] };
+    return { rows: [] };
+  });
+
+  await listAuditEvents({ page: 1, pageSize: 25 });
+  await getAuditEvent(5);
+
+  // lista, conteo, desplegable de usuarios y detalle
+  assert.equal(calls.length, 4);
+  for (const { sql } of calls) {
+    assert.match(sql, /FROM public\.usuario_modulo um_costos/);
+    assert.match(sql, /um_costos\.id_usuario = a\.usuario_id/);
+    assert.match(sql, /lower\(btrim\(m_costos\.codigo\)\) = 'costos'/);
+    assert.match(sql, /m_costos\.estado_registro = 1/);
+  }
 });

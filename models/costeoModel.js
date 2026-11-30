@@ -319,27 +319,33 @@ export async function getInventoryProducts(fincaId) {
   return result.rows;
 }
 
-export async function getAvailableKardexOutputs(fincaId, cultivoId) {
+// Salidas de Kardex de la finca que todavía tienen saldo sin asociar a costos.
+// Cada consumo registrado en costo_insumo_detalle descuenta del saldo; cuando una
+// salida se usa por completo deja de aparecer.
+export async function getAvailableKardexOutputs(fincaId) {
   const result = await pool.query(
     `SELECT k.id_kardex AS "idKardex",
             p.nombre AS producto,
             COALESCE(NULLIF(btrim(k.detalle), ''), 'Salida de Kardex') AS referencia,
             k.fecha AS "fechaSalida",
-            pp.unidad_contenido AS unidad,
-            (k.cantidad * pp.contenido_por_envase)::numeric(18,6) AS "cantidadOriginal",
+            pres.unidad AS unidad,
+            (k.cantidad * pres.contenido)::numeric(18,6) AS "cantidadOriginal",
             COALESCE(usado.cantidad_asociada, 0)::numeric(18,6) AS "cantidadAsociada",
             GREATEST(
-              (k.cantidad * pp.contenido_por_envase)
+              (k.cantidad * pres.contenido)
                 - COALESCE(usado.cantidad_asociada, 0),
               0
             )::numeric(18,6) AS "cantidadDisponible",
-            round(k.costo_unitario / pp.contenido_por_envase, 6) AS "costoUnitario"
-     FROM inventario.kardex_destino_cultivo kd
-     JOIN inventario.kardex k ON k.id_kardex = kd.id_kardex
+            round(k.costo_unitario / pres.contenido, 6) AS "costoUnitario"
+     FROM inventario.kardex k
      JOIN inventario.producto p ON p.id_producto = k.id_producto
-     JOIN inventario.presentacion_producto pp ON pp.id_producto = p.id_producto
-     JOIN cultivo c ON c.idcultivo = kd.idcultivo
-     JOIN estado_cultivo estado ON estado.idestadocultivo = c.idestadocultivo
+     LEFT JOIN inventario.presentacion_producto pp ON pp.id_producto = p.id_producto
+     -- Sin presentación configurada, cada unidad del Kardex es una unidad del producto.
+     CROSS JOIN LATERAL (
+       SELECT COALESCE(pp.contenido_por_envase, 1) AS contenido,
+              left(COALESCE(NULLIF(btrim(pp.unidad_contenido), ''),
+                            NULLIF(btrim(p.unidadmedida), ''), 'unidad'), 20) AS unidad
+     ) pres
      LEFT JOIN LATERAL (
        SELECT sum(d.cantidad_utilizada) AS cantidad_asociada
        FROM public.costo_insumo_detalle d
@@ -347,16 +353,24 @@ export async function getAvailableKardexOutputs(fincaId, cultivoId) {
      ) usado ON TRUE
      WHERE k.tipo = 'SALIDA'
        AND k.id_finca = $1
-       AND c.idfinca = $1
-       AND lower(btrim(estado.nombre)) = 'en proceso'
-       AND c.estado_registro = 1
-       AND kd.idcultivo = $2
-       AND (k.cantidad * pp.contenido_por_envase)
+       AND (k.cantidad * pres.contenido)
              - COALESCE(usado.cantidad_asociada, 0) > 0
      ORDER BY k.fecha DESC, k.id_kardex DESC`,
-    [fincaId, cultivoId]
+    [fincaId]
   );
   return result.rows;
+}
+
+// El cultivo debe pertenecer a la finca en la que está posicionado el usuario.
+export async function cultivoPerteneceAFinca(fincaId, cultivoId) {
+  const result = await pool.query(
+    `SELECT EXISTS (
+       SELECT 1 FROM public.cultivo c
+       WHERE c.idcultivo = $2 AND c.idfinca = $1
+     ) AS pertenece`,
+    [fincaId, cultivoId]
+  );
+  return Boolean(result.rows[0]?.pertenece);
 }
 
 export async function userHasAssignedCultivo(userId, fincaId, cultivoId) {

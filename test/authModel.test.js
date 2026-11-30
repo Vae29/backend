@@ -36,10 +36,10 @@ test('login lookup only returns users assigned to the costos module', async () =
     assert.equal(user.id, 4);
     assert.equal(user.password, undefined);
     assert.deepEqual(queries[0].params, ['admin@prueba.com']);
-    assert.match(queries[0].query, /usuario_modulos um/);
-    assert.match(queries[0].query, /JOIN modulos m ON m\.id_modulo = um\.id_modulo/);
+    assert.match(queries[0].query, /usuario_modulo um/);
+    assert.match(queries[0].query, /JOIN modulo m ON m\.idmodulo = um\.idmodulo/);
     assert.match(queries[0].query, /um\.id_usuario = u\.id_usuario/);
-    assert.match(queries[0].query, /m\.nombre = 'costos'/);
+    assert.match(queries[0].query, /lower\(btrim\(m\.codigo\)\) = 'costos'/);
   } finally {
     pool.query = originalQuery;
   }
@@ -91,11 +91,11 @@ test('user listing includes users assigned to either supported module', async ()
   try {
     assert.deepEqual(await fetchAllUsers('ACTIVO'), []);
     assert.deepEqual(queries[0].params, [1]);
-    assert.match(queries[0].query, /usuario_modulos um/);
-    assert.match(queries[0].query, /JOIN modulos m ON m\.id_modulo = um\.id_modulo/);
+    assert.match(queries[0].query, /usuario_modulo um/);
+    assert.match(queries[0].query, /JOIN modulo m ON m\.idmodulo = um\.idmodulo/);
     assert.match(queries[0].query, /um\.id_usuario = u\.id_usuario/);
-    assert.match(queries[0].query, /m\.nombre IN \('costos', 'inventario'\)/);
-    assert.match(queries[0].query, /array_agg\(m\.nombre ORDER BY m\.nombre\)/);
+    assert.match(queries[0].query, /lower\(btrim\(m\.codigo\)\) IN \('costos', 'inventario'\)/);
+    assert.match(queries[0].query, /array_agg\(DISTINCT lower\(btrim\(m\.codigo\)\) ORDER BY lower\(btrim\(m\.codigo\)\)\)/);
     assert.match(queries[0].query, /correo_recuperacion/);
     assert.doesNotMatch(queries[0].query, /contraseña|password/i);
   } finally {
@@ -171,8 +171,8 @@ test('createUser persists the selected module memberships', async (t) => {
     if (/INSERT INTO usuario \(/.test(query)) {
       return { rows: [{ id: 8, email: 'nueva@example.com' }] };
     }
-    if (/INSERT INTO usuario_modulos/.test(query)) {
-      return { rows: [{ id_modulo: 1 }, { id_modulo: 2 }] };
+    if (/INSERT INTO usuario_modulo \(/.test(query)) {
+      return { rows: [{ idmodulo: 1 }, { idmodulo: 2 }] };
     }
     return { rows: [] };
   });
@@ -187,7 +187,7 @@ test('createUser persists the selected module memberships', async (t) => {
     modulos: ['costos', 'inventario'],
   });
 
-  const moduleInsert = queries.find(({ query }) => /INSERT INTO usuario_modulos/.test(query));
+  const moduleInsert = queries.find(({ query }) => /INSERT INTO usuario_modulo \(/.test(query));
   const userInsert = queries.find(({ query }) => /INSERT INTO usuario \(/.test(query));
   assert.match(userInsert.query, /correo_recuperacion/);
   assert.equal(userInsert.params[3], 'personal@example.com');
@@ -202,10 +202,10 @@ test('updateUser replaces module memberships and returns the saved modules', asy
     if (/UPDATE usuario/.test(query)) {
       return { rows: [{ id: 8, email: 'editado@example.com', rol: 2 }] };
     }
-    if (/INSERT INTO usuario_modulos/.test(query)) {
-      return { rows: [{ id_modulo: 1 }] };
+    if (/INSERT INTO usuario_modulo \(/.test(query)) {
+      return { rows: [{ idmodulo: 1 }] };
     }
-    if (/SELECT COALESCE\(array_agg\(m\.nombre/.test(query)) {
+    if (/SELECT COALESCE\(array_agg\(DISTINCT lower\(btrim\(m\.codigo/.test(query)) {
       return { rows: [{ modulos: ['costos'] }] };
     }
     return { rows: [] };
@@ -223,12 +223,12 @@ test('updateUser replaces module memberships and returns the saved modules', asy
   });
 
   assert.deepEqual(user.modulos, ['costos']);
-  const deleteModules = queries.find(({ query }) => /DELETE FROM usuario_modulos/.test(query));
-  const insertModules = queries.find(({ query }) => /INSERT INTO usuario_modulos/.test(query));
+  const deleteModules = queries.find(({ query }) => /DELETE FROM usuario_modulo /.test(query));
+  const insertModules = queries.find(({ query }) => /INSERT INTO usuario_modulo \(/.test(query));
   const updateQuery = queries.find(({ query }) => /UPDATE usuario/.test(query));
   assert.match(updateQuery.query, /correo_recuperacion = COALESCE/);
   assert.equal(updateQuery.params[4], 'personal@example.com');
-  assert.match(deleteModules.query, /m\.nombre IN \('costos', 'inventario'\)/);
+  assert.match(deleteModules.query, /lower\(btrim\(m\.codigo\)\) IN \('costos', 'inventario'\)/);
   assert.deepEqual(deleteModules.params, [8]);
   assert.deepEqual(insertModules.params, [8, ['costos']]);
 });

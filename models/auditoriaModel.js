@@ -1,6 +1,7 @@
 import pool from '../config/db.js';
 
 export const AUDIT_MODULES = [
+  'FINCAS',
   'CULTIVOS',
   'COSTOS',
   'COSECHAS',
@@ -22,11 +23,14 @@ export const AUDIT_ACTIONS = [
   'EXPORTACION',
 ];
 
+// Tablas que maneja el proyecto de costos.
 export const AUDIT_ENTITIES = [
+  'finca',
   'usuario',
   'usuario_cultivo',
   'usuario_finca',
-  'usuario_modulos',
+  'usuario_modulo',
+  'usuario_modulos', // historial anterior a la unificación en usuario_modulo
   'cultivo',
   'etapa_cultivo',
   'etapas',
@@ -50,9 +54,24 @@ export const AUDIT_ENTITIES = [
 const CROP_ID_FIELDS = ['idcultivo', 'cultivoId'];
 const COST_MODULES = AUDIT_MODULES.filter((module) => module !== 'REPORTES');
 const COST_ENTITIES = AUDIT_ENTITIES.filter((entity) => entity !== 'reportes');
+// Solo eventos de las tablas del proyecto de costos, hechos por usuarios que
+// pertenecen al módulo costos (public.usuario_modulo / public.modulo).
+// En la base compartida, los eventos de inventario, turismo u otros usuarios
+// quedan fuera aunque toquen tablas comunes.
+const COSTOS_USER_SCOPE = `EXISTS (
+  SELECT 1
+    FROM public.usuario_modulo um_costos
+    JOIN public.modulo m_costos ON m_costos.idmodulo = um_costos.idmodulo
+   WHERE um_costos.id_usuario = a.usuario_id
+     AND lower(btrim(m_costos.codigo)) = 'costos'
+     AND m_costos.estado_registro = 1
+)`;
 const AUDIT_SCOPE = `(
-  (a.modulo = ANY($1::text[]) AND a.tabla_afectada = ANY($2::text[]))
-  OR (a.modulo = 'REPORTES' AND a.tabla_afectada = 'reportes')
+  (
+    (a.modulo = ANY($1::text[]) AND a.tabla_afectada = ANY($2::text[]))
+    OR (a.modulo = 'REPORTES' AND a.tabla_afectada = 'reportes')
+  )
+  AND ${COSTOS_USER_SCOPE}
 )`;
 
 function buildWhere(filters) {
@@ -225,7 +244,7 @@ async function getRelatedLabels(snapshots) {
     unidades: collectIds(snapshots, ['idunidadmedida']),
     tiposPrecio: collectIds(snapshots, ['idtipoprecio']),
     roles: collectIds(snapshots, ['id_roles']),
-    modulos: collectIds(snapshots, ['id_modulo']),
+    modulos: collectIds(snapshots, ['idmodulo']),
   };
 
   const result = await pool.query(
@@ -265,8 +284,8 @@ async function getRelatedLabels(snapshots) {
          FROM public.tipo_precio WHERE idtipoprecio = ANY($12::integer[])), '{}'::jsonb) AS "tiposPrecio",
        COALESCE((SELECT jsonb_object_agg(id_roles::text, nombre)
          FROM public.roles WHERE id_roles = ANY($13::integer[])), '{}'::jsonb) AS roles,
-       COALESCE((SELECT jsonb_object_agg(id_modulo::text, nombre)
-         FROM public.modulos WHERE id_modulo = ANY($14::integer[])), '{}'::jsonb) AS modulos`,
+       COALESCE((SELECT jsonb_object_agg(idmodulo::text, nombre)
+         FROM public.modulo WHERE idmodulo = ANY($14::integer[])), '{}'::jsonb) AS modulos`,
     [
       ids.usuarios,
       ids.cultivos,
