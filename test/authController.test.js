@@ -29,8 +29,10 @@ function createResponse() {
 }
 
 test('password reset invalidates its code when email delivery fails', async (t) => {
-  const smtpNames = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS', 'SMTP_FROM'];
+  const smtpNames = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS', 'SMTP_FROM', 'BREVO_API_KEY', 'BREVO_SENDER'];
   const previousSmtp = Object.fromEntries(smtpNames.map((name) => [name, process.env[name]]));
+  delete process.env.BREVO_API_KEY;
+  delete process.env.BREVO_SENDER;
   Object.assign(process.env, {
     SMTP_HOST: 'smtp.example.com',
     SMTP_PORT: '465',
@@ -56,16 +58,6 @@ test('password reset invalidates its code when email delivery fails', async (t) 
           correoRecuperacion: 'personal@example.com',
         }],
       };
-    }
-    if (/FROM public\.configuracion_correo/.test(sql)) {
-      const error = new Error('config table missing');
-      error.code = '42P01';
-      throw error;
-    }
-    if (/UPDATE public\.configuracion_correo/.test(sql)) {
-      const error = new Error('config table missing');
-      error.code = '42P01';
-      throw error;
     }
     return { rows: [] };
   });
@@ -131,8 +123,10 @@ test('recovery-email verification returns the account login identifier', async (
 });
 
 test('admin-triggered reset sends the code to the recovery email', async (t) => {
-  const smtpNames = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS', 'SMTP_FROM'];
+  const smtpNames = ['SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASS', 'SMTP_FROM', 'BREVO_API_KEY', 'BREVO_SENDER'];
   const previousSmtp = Object.fromEntries(smtpNames.map((name) => [name, process.env[name]]));
+  delete process.env.BREVO_API_KEY;
+  delete process.env.BREVO_SENDER;
   Object.assign(process.env, {
     SMTP_HOST: 'smtp.example.com',
     SMTP_PORT: '465',
@@ -160,11 +154,6 @@ test('admin-triggered reset sends the code to the recovery email', async (t) => 
       };
     }
     if (/fn_auditoria_registrar_evento/.test(sql)) return { rows: [{ id: 12 }] };
-    if (/FROM public\.configuracion_correo/.test(sql) || /UPDATE public\.configuracion_correo/.test(sql)) {
-      const error = new Error('config table missing');
-      error.code = '42P01';
-      throw error;
-    }
     return { rows: [] };
   });
   t.mock.method(pool, 'connect', async () => ({

@@ -1,18 +1,11 @@
 import nodemailer from 'nodemailer';
 import {
   getActiveEmailTransportSettings,
-  getConfiguredEmailTransportSettings,
-  emailStatusError,
-  recordEmailConfigTest,
-  recordEmailConfigVerification,
-  recordEmailDeliveryFailure,
-  recordEmailDeliverySuccess,
-  resolveTestEmailTarget,
   safeEmailErrorLog,
   translateEmailError,
 } from './emailConfigService.js';
 
-const smtpTimeoutMs = 15000;
+const timeoutMs = 15000;
 const BREVO_API = 'https://api.brevo.com/v3';
 
 export function wasRecipientAcceptedBySmtp(acceptedRecipients, recipient) {
@@ -44,18 +37,24 @@ export function classifyBrevoError(status, body = {}) {
   });
 }
 
-async function brevoRequest(path, apiKey, { method = 'GET', body, fetchImpl = fetch } = {}) {
+async function deliverWithBrevo(settings, message, fetchImpl = fetch) {
   let response;
   try {
-    response = await fetchImpl(`${BREVO_API}${path}`, {
-      method,
+    response = await fetchImpl(`${BREVO_API}/smtp/email`, {
+      method: 'POST',
       headers: {
-        'api-key': apiKey,
+        'api-key': settings.pass,
         accept: 'application/json',
-        ...(body ? { 'content-type': 'application/json' } : {}),
+        'content-type': 'application/json',
       },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(smtpTimeoutMs),
+      body: JSON.stringify({
+        sender: { email: settings.from, name: 'AgroGestión' },
+        to: [{ email: message.to }],
+        subject: message.subject,
+        htmlContent: message.html,
+        textContent: message.text,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     throw Object.assign(new Error(`No se pudo conectar con Brevo: ${error?.name || 'error de red'}`), { code: 'BREVO_NETWORK' });
@@ -64,21 +63,6 @@ async function brevoRequest(path, apiKey, { method = 'GET', body, fetchImpl = fe
   if (!response.ok) {
     throw classifyBrevoError(response.status, data);
   }
-  return data;
-}
-
-async function deliverWithBrevo(settings, message, fetchImpl) {
-  await brevoRequest('/smtp/email', settings.pass, {
-    method: 'POST',
-    fetchImpl,
-    body: {
-      sender: { email: settings.from, name: 'AgroGestión' },
-      to: [{ email: message.to }],
-      subject: message.subject,
-      htmlContent: message.html,
-      textContent: message.text,
-    },
-  });
   // Misma forma que nodemailer para reutilizar la validación de destinatario.
   return { accepted: [message.to] };
 }
@@ -96,9 +80,9 @@ function createTransporter(settings) {
       user: settings.user,
       pass: settings.pass,
     },
-    connectionTimeout: smtpTimeoutMs,
-    greetingTimeout: smtpTimeoutMs,
-    socketTimeout: smtpTimeoutMs,
+    connectionTimeout: timeoutMs,
+    greetingTimeout: timeoutMs,
+    socketTimeout: timeoutMs,
   });
 }
 
@@ -106,44 +90,12 @@ export async function deliver(settings, message, { fetchImpl } = {}) {
   if (settings.provider === 'brevo') {
     return deliverWithBrevo(settings, message, fetchImpl);
   }
-  const transporter = createTransporter(settings);
-  return transporter.sendMail({ from: settings.from, ...message });
+  return createTransporter(settings).sendMail({ from: settings.from, ...message });
 }
 
-/**
- * Comprueba credenciales sin enviar un correo:
- * - SMTP: conecta y se autentica.
- * - Brevo: valida la clave y que el remitente esté verificado y activo.
- */
-export async function verifyEmailSettings(settings, { fetchImpl } = {}) {
-  if (settings.provider === 'brevo') {
-    const data = await brevoRequest('/senders', settings.pass, { fetchImpl });
-    const sender = (data?.senders || []).find(
-      (item) => String(item.email || '').toLowerCase() === String(settings.from).toLowerCase(),
-    );
-    if (!sender || sender.active === false) {
-      throw Object.assign(new Error('Remitente no verificado en Brevo'), { code: 'BREVO_SENDER' });
-    }
-    return true;
-  }
-  await createTransporter(settings).verify();
-  return true;
-}
-
-// Verifica la configuración recién guardada y la activa si las credenciales sirven.
-export async function verifyStoredEmailConfig() {
-  let settings;
-  try {
-    settings = await getConfiguredEmailTransportSettings();
-    await verifyEmailSettings(settings);
-    const config = await recordEmailConfigVerification({ success: true });
-    return { success: true, config };
-  } catch (error) {
-    console.error(`[Correo] La verificación de la configuración falló: ${safeEmailErrorLog(error, settings)}`);
-    const config = await recordEmailConfigVerification({ success: false, errorMessage: emailStatusError(error) });
-    return { success: false, message: translateEmailError(error), config };
-  }
-}
+/* =========================
+   Correos del sistema
+   ========================= */
 
 const resetEmailHtml = (code) => `
   <div style="font-family:Arial,Helvetica,sans-serif;max-width:480px;margin:0 auto;color:#2d3b31">
@@ -157,120 +109,46 @@ const resetEmailHtml = (code) => `
 export async function sendResetCodeEmail(to, code) {
   let settings;
   try {
-    settings = await getActiveEmailTransportSettings();
+    settings = getActiveEmailTransportSettings();
     await deliver(settings, {
       to,
       subject: 'Código de recuperación de AgroGestión',
       text: `Tu código de recuperación es: ${code}\n\nEn la pantalla de recuperación, ingresa el correo con el que solicitaste el código. No compartas este código con nadie. Expira en 5 minutos.`,
       html: resetEmailHtml(code),
     });
-    await recordEmailDeliverySuccess(settings.source);
     return true;
   } catch (error) {
-    const safeMessage = emailStatusError(error);
     console.error(`[Correo] Falló el envío del código de recuperación: ${safeEmailErrorLog(error, settings)}`);
-    if (settings?.source === 'database') {
-      await recordEmailDeliveryFailure(safeMessage);
-    }
     return false;
   }
 }
 
 const TEST_MESSAGE = {
-  subject: 'Prueba de configuración de correo - AgroGestión',
+  subject: 'Prueba de correo - AgroGestión',
   text: 'Este es un correo de prueba de AgroGestión. Si lo recibes, los códigos de recuperación de contraseña también llegarán.',
   html: '<p>Este es un correo de prueba de AgroGestión.</p><p>Si lo recibes, los códigos de recuperación de contraseña también llegarán.</p>',
 };
 
-const testSuccessMessage = (to) =>
-  `Correo de prueba enviado a ${to}. Si no aparece en unos minutos, revisa la carpeta de correo no deseado o spam.`;
+export async function sendTestEmail(to) {
+  let settings;
+  try {
+    settings = getActiveEmailTransportSettings();
+  } catch (error) {
+    return { success: false, statusCode: 400, message: translateEmailError(error) };
+  }
 
-// Prueba con las variables del servidor (Render): no hay fila que actualizar.
-async function sendEnvironmentTestEmail(settings, to) {
   try {
     const info = await deliver(settings, { to, ...TEST_MESSAGE });
-    if (wasRecipientAcceptedBySmtp(info.accepted, to)) {
-      return { success: true, statusCode: 200, message: testSuccessMessage(to) };
+    if (!wasRecipientAcceptedBySmtp(info.accepted, to)) {
+      return { success: false, statusCode: 502, message: 'El servidor de correo no confirmó la aceptación del destinatario.' };
     }
-    return { success: false, statusCode: 502, message: 'El servidor de correo no confirmó la aceptación del destinatario.' };
+    return {
+      success: true,
+      statusCode: 200,
+      message: `Correo de prueba enviado a ${to}. Si no aparece en unos minutos, revisa la carpeta de correo no deseado o spam.`,
+    };
   } catch (error) {
-    console.error(`[Correo] Falló la prueba de envío (variables del servidor): ${safeEmailErrorLog(error, settings)}`);
+    console.error(`[Correo] Falló la prueba de envío: ${safeEmailErrorLog(error, settings)}`);
     return { success: false, statusCode: 502, message: translateEmailError(error) };
   }
-}
-
-export async function sendConfiguredTestEmail({ to, userId, ip }) {
-  let settings;
-  let success = false;
-  let errorMessage = null;
-  let storedErrorMessage = null;
-  let statusCode = 502;
-
-  let target;
-  try {
-    target = await resolveTestEmailTarget();
-  } catch (error) {
-    if (error.code === 'NO_CONFIG') {
-      return { success: false, statusCode: 400, message: 'Todavía no hay un correo configurado para enviar los códigos.' };
-    }
-    return { success: false, statusCode: 503, message: error.message };
-  }
-  if (target.kind === 'environment') {
-    return sendEnvironmentTestEmail(target.settings, to);
-  }
-
-  try {
-    settings = await getConfiguredEmailTransportSettings();
-  } catch (error) {
-    if (error.name === 'EmailConfigStorageUnavailableError') {
-      return { success: false, statusCode: 503, message: error.message };
-    }
-    if (error.message === 'Guarda una configuración de correo antes de probarla.') {
-      return { success: false, statusCode: 400, message: error.message };
-    }
-    errorMessage = error.name === 'EmailConfigDecryptionError'
-      ? error.message
-      : translateEmailError(error);
-    storedErrorMessage = errorMessage;
-    console.error(`[Correo] Falló la prueba de envío: ${safeEmailErrorLog(error, settings)}`);
-  }
-
-  if (settings) {
-    try {
-      const deliveryInfo = await deliver(settings, { to, ...TEST_MESSAGE });
-      if (wasRecipientAcceptedBySmtp(deliveryInfo.accepted, to)) {
-        success = true;
-        statusCode = 200;
-      } else {
-        errorMessage = 'El servidor de correo no confirmó la aceptación del destinatario.';
-        storedErrorMessage = errorMessage;
-      }
-    } catch (error) {
-      errorMessage = translateEmailError(error);
-      storedErrorMessage = emailStatusError(error);
-      console.error(`[Correo] Falló la prueba de envío: ${safeEmailErrorLog(error, settings)}`);
-    }
-  }
-
-  try {
-    await recordEmailConfigTest({
-      success,
-      errorMessage: storedErrorMessage || errorMessage,
-      userId,
-      ip,
-    });
-  } catch (error) {
-    console.error(`[Correo] No se pudo guardar el resultado de la prueba: ${safeEmailErrorLog(error)}`);
-    return {
-      success: false,
-      statusCode: error.name === 'EmailConfigStorageUnavailableError' ? 503 : 500,
-      message: 'No se pudo guardar el resultado de la prueba de correo.',
-    };
-  }
-
-  return {
-    success,
-    statusCode,
-    message: success ? testSuccessMessage(to) : errorMessage,
-  };
 }
