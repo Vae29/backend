@@ -7,6 +7,7 @@ import {
   recordEmailConfigVerification,
   recordEmailDeliveryFailure,
   recordEmailDeliverySuccess,
+  resolveTestEmailTarget,
   safeEmailErrorLog,
   translateEmailError,
 } from './emailConfigService.js';
@@ -175,12 +176,48 @@ export async function sendResetCodeEmail(to, code) {
   }
 }
 
+const TEST_MESSAGE = {
+  subject: 'Prueba de configuración de correo - AgroGestión',
+  text: 'Este es un correo de prueba de AgroGestión. Si lo recibes, los códigos de recuperación de contraseña también llegarán.',
+  html: '<p>Este es un correo de prueba de AgroGestión.</p><p>Si lo recibes, los códigos de recuperación de contraseña también llegarán.</p>',
+};
+
+const testSuccessMessage = (to) =>
+  `Correo de prueba enviado a ${to}. Si no aparece en unos minutos, revisa la carpeta de correo no deseado o spam.`;
+
+// Prueba con las variables del servidor (Render): no hay fila que actualizar.
+async function sendEnvironmentTestEmail(settings, to) {
+  try {
+    const info = await deliver(settings, { to, ...TEST_MESSAGE });
+    if (wasRecipientAcceptedBySmtp(info.accepted, to)) {
+      return { success: true, statusCode: 200, message: testSuccessMessage(to) };
+    }
+    return { success: false, statusCode: 502, message: 'El servidor de correo no confirmó la aceptación del destinatario.' };
+  } catch (error) {
+    console.error(`[Correo] Falló la prueba de envío (variables del servidor): ${safeEmailErrorLog(error, settings)}`);
+    return { success: false, statusCode: 502, message: translateEmailError(error) };
+  }
+}
+
 export async function sendConfiguredTestEmail({ to, userId, ip }) {
   let settings;
   let success = false;
   let errorMessage = null;
   let storedErrorMessage = null;
   let statusCode = 502;
+
+  let target;
+  try {
+    target = await resolveTestEmailTarget();
+  } catch (error) {
+    if (error.code === 'NO_CONFIG') {
+      return { success: false, statusCode: 400, message: 'Todavía no hay un correo configurado para enviar los códigos.' };
+    }
+    return { success: false, statusCode: 503, message: error.message };
+  }
+  if (target.kind === 'environment') {
+    return sendEnvironmentTestEmail(target.settings, to);
+  }
 
   try {
     settings = await getConfiguredEmailTransportSettings();
@@ -200,12 +237,7 @@ export async function sendConfiguredTestEmail({ to, userId, ip }) {
 
   if (settings) {
     try {
-      const deliveryInfo = await deliver(settings, {
-        to,
-        subject: 'Prueba de configuración de correo - AgroGestión',
-        text: 'Este es un correo de prueba de la configuración de correo de AgroGestión. Si lo recibes, los códigos de recuperación también llegarán.',
-        html: '<p>Este es un correo de prueba de la configuración de correo de AgroGestión.</p><p>Si lo recibes, los códigos de recuperación de contraseña también llegarán.</p>',
-      });
+      const deliveryInfo = await deliver(settings, { to, ...TEST_MESSAGE });
       if (wasRecipientAcceptedBySmtp(deliveryInfo.accepted, to)) {
         success = true;
         statusCode = 200;
@@ -239,8 +271,6 @@ export async function sendConfiguredTestEmail({ to, userId, ip }) {
   return {
     success,
     statusCode,
-    message: success
-      ? `Correo de prueba enviado a ${to}. Si no aparece, revisa la carpeta de correo no deseado o spam.`
-      : errorMessage,
+    message: success ? testSuccessMessage(to) : errorMessage,
   };
 }

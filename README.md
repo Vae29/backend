@@ -56,6 +56,17 @@ o `../migracion_correo_proveedor.sql` para Supabase):
 Al guardar, el backend verifica las credenciales (en Brevo también que el
 remitente esté verificado) y, si son correctas, deja la configuración activa.
 
+### Configuración recomendada (la dueña de la finca no toca nada técnico)
+
+El panel muestra a la administradora solo una tarjeta simple: "Funcionando" o
+"Comunícate con soporte técnico", el correo desde el que se envían los códigos y
+un botón para enviarse un correo de prueba. El formulario técnico queda plegado
+en "Configuración técnica (solo soporte)".
+
+Lo recomendado es que soporte técnico configure el envío una sola vez en Render
+(Environment) con `BREVO_API_KEY` y `BREVO_SENDER`, usando un Gmail exclusivo del
+sistema. Así no se puede borrar por error desde el panel.
+
 ## Respaldo por variables de entorno
 
 Si no hay una configuración activa en la base, el backend usa estas variables

@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { validateConfig } from '../controllers/emailConfigController.js';
+import pool from '../config/db.js';
 import {
   deriveKeyFromSecrets,
   getEnvironmentMailSettings,
+  summarizeEmailStatus,
   translateEmailError,
 } from '../utils/emailConfigService.js';
-import { classifyBrevoError, deliver, verifyEmailSettings } from '../utils/emailSender.js';
+import { classifyBrevoError, deliver, sendConfiguredTestEmail, verifyEmailSettings } from '../utils/emailSender.js';
 
 const brevoSettings = {
   provider: 'brevo',
@@ -90,6 +92,56 @@ test('verificación de Brevo exige que el remitente esté verificado y activo', 
 
   const badKey = fakeFetch([{ status: 401, body: { code: 'unauthorized', message: 'Key not found' } }]);
   await assert.rejects(verifyEmailSettings(brevoSettings, { fetchImpl: badKey.impl }), { code: 'BREVO_AUTH' });
+});
+
+test('estado simple para el panel: funcionando, con error o sin configurar', () => {
+  assert.deepEqual(
+    summarizeEmailStatus({ fuente: 'database', activo: true, remitente: 'a@gmail.com', respaldo: null }),
+    { estado: 'ok', remitenteActivo: 'a@gmail.com', fuenteActiva: 'database' },
+  );
+  // Configuración guardada con error, pero el servidor tiene respaldo: sigue funcionando.
+  assert.deepEqual(
+    summarizeEmailStatus({ fuente: 'database', activo: false, ultimo_error: 'x', respaldo: { from: 'sis@gmail.com' } }),
+    { estado: 'ok', remitenteActivo: 'sis@gmail.com', fuenteActiva: 'environment' },
+  );
+  assert.equal(summarizeEmailStatus({ fuente: 'database', activo: false, ultimo_error: 'x', respaldo: null }).estado, 'error');
+  assert.equal(summarizeEmailStatus({ fuente: 'none', activo: false, respaldo: null }).estado, 'none');
+});
+
+test('el correo de prueba usa las variables del servidor cuando no hay configuración guardada', async (t) => {
+  const previous = { key: process.env.BREVO_API_KEY, sender: process.env.BREVO_SENDER };
+  process.env.BREVO_API_KEY = 'xkeysib-servidor';
+  process.env.BREVO_SENDER = 'sistema@gmail.com';
+  t.after(() => {
+    if (previous.key === undefined) delete process.env.BREVO_API_KEY; else process.env.BREVO_API_KEY = previous.key;
+    if (previous.sender === undefined) delete process.env.BREVO_SENDER; else process.env.BREVO_SENDER = previous.sender;
+  });
+  t.mock.method(pool, 'query', async () => ({ rows: [] }));
+  const sent = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    sent.push({ url, body: JSON.parse(init.body) });
+    return { ok: true, status: 201, json: async () => ({ messageId: '1' }) };
+  });
+
+  const result = await sendConfiguredTestEmail({ to: 'duena@gmail.com', userId: 1, ip: null });
+  assert.equal(result.success, true);
+  assert.equal(result.statusCode, 200);
+  assert.equal(sent[0].url, 'https://api.brevo.com/v3/smtp/email');
+  assert.equal(sent[0].body.sender.email, 'sistema@gmail.com');
+  assert.deepEqual(sent[0].body.to, [{ email: 'duena@gmail.com' }]);
+});
+
+test('sin ninguna configuración, la prueba responde en lenguaje simple', async (t) => {
+  const keys = ['BREVO_API_KEY', 'BREVO_SENDER', 'SMTP_HOST', 'SMTP_USER', 'SMTP_PASS', 'SMTP_FROM'];
+  const previous = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  keys.forEach((k) => delete process.env[k]);
+  t.after(() => keys.forEach((k) => { if (previous[k] !== undefined) process.env[k] = previous[k]; }));
+  t.mock.method(pool, 'query', async () => ({ rows: [] }));
+
+  const result = await sendConfiguredTestEmail({ to: 'duena@gmail.com', userId: 1, ip: null });
+  assert.equal(result.success, false);
+  assert.equal(result.statusCode, 400);
+  assert.match(result.message, /Todavía no hay un correo configurado/);
 });
 
 test('errores de Brevo se traducen a mensajes accionables', () => {

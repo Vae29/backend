@@ -325,11 +325,38 @@ async function getDecryptedSettings(row) {
   }
 }
 
+/**
+ * Estado en lenguaje simple para la tarjeta del panel:
+ * - ok:    hay un correo funcionando (guardado y activo, o variables del servidor).
+ * - error: hay una configuración guardada con error y no hay respaldo.
+ * - none:  no hay nada configurado.
+ */
+export function summarizeEmailStatus(config) {
+  if (config.fuente === 'database' && config.activo) {
+    return { estado: 'ok', remitenteActivo: config.remitente, fuenteActiva: 'database' };
+  }
+  if (config.respaldo) {
+    return { estado: 'ok', remitenteActivo: config.respaldo.from, fuenteActiva: 'environment' };
+  }
+  if (config.fuente === 'database' && config.ultimo_error) {
+    return { estado: 'error', remitenteActivo: null, fuenteActiva: null };
+  }
+  return { estado: 'none', remitenteActivo: null, fuenteActiva: null };
+}
+
 export async function getAdminEmailConfig() {
+  const config = await buildAdminEmailConfig();
+  const { respaldo, ...rest } = config;
+  return { ...rest, ...summarizeEmailStatus(config) };
+}
+
+async function buildAdminEmailConfig() {
   const { available, row } = await readConfigRow();
   const environment = getEnvironmentMailSettings();
+  const respaldo = environment ? { from: environment.from, provider: environment.provider } : null;
   if (!row) {
     return {
+      respaldo,
       proveedor: environment?.provider || 'brevo',
       remitente: environment?.from || '',
       host: environment?.provider === 'smtp' ? environment.host : DEFAULT_HOST,
@@ -358,6 +385,7 @@ export async function getAdminEmailConfig() {
 
   return {
     ...config,
+    respaldo,
     storageAvailable: true,
     fuente: 'database',
     respaldoActivo: Boolean(environment),
@@ -413,6 +441,25 @@ export async function getActiveEmailTransportSettings() {
     missingMailConfigWarned = true;
   }
   throw Object.assign(new Error('No hay una configuración de correo activa.'), { code: 'NO_CONFIG' });
+}
+
+/**
+ * Qué configuración debe usar el correo de prueba: la guardada en el panel si
+ * está activa (o si no hay otra), y si no, la de las variables del servidor.
+ */
+export async function resolveTestEmailTarget() {
+  const { available, row } = await readConfigRow();
+  const environment = getEnvironmentMailSettings();
+  if (row && (row.activo || !environment)) {
+    return { kind: 'database' };
+  }
+  if (environment) {
+    return { kind: 'environment', settings: environment };
+  }
+  if (!available) {
+    throw new EmailConfigStorageUnavailableError();
+  }
+  throw Object.assign(new Error('No hay un correo configurado.'), { code: 'NO_CONFIG' });
 }
 
 export async function getConfiguredEmailTransportSettings() {
