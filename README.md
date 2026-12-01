@@ -39,34 +39,54 @@ automáticamente. Aplica la migración `up` en la base antes de guardar una
 configuración. Mientras la tabla no exista, la aplicación continúa usando las
 variables SMTP de respaldo.
 
+## Proveedor de envío: Brevo o SMTP
+
+**Render (plan gratuito) bloquea el correo SMTP** (puertos 25, 465 y 587), así que
+Gmail por SMTP no puede enviar los códigos desde allí. Por eso el panel ofrece dos
+proveedores (columna `proveedor`, migración `migrations/009-correo-proveedor.up.sql`
+o `../migracion_correo_proveedor.sql` para Supabase):
+
+- **Brevo (recomendado en Render):** API HTTPS (puerto 443). Cuenta gratuita de
+  300 correos al día. Hay que verificar el correo remitente en Brevo y crear una
+  clave API (`xkeysib-…`). Si Brevo bloquea la IP del servidor, desactiva el
+  bloqueo en *Seguridad → IPs autorizadas*.
+- **SMTP (Gmail):** solo en un plan pago de Render o en local. Usa una contraseña
+  de aplicación de Google.
+
+Al guardar, el backend verifica las credenciales (en Brevo también que el
+remitente esté verificado) y, si son correctas, deja la configuración activa.
+
 ## Respaldo por variables de entorno
 
-Si no hay una configuración activa en la base, el backend usa estas variables:
+Si no hay una configuración activa en la base, el backend usa estas variables
+(Brevo tiene prioridad si están ambas):
 
 | Variable | Valor |
 | --- | --- |
+| `BREVO_API_KEY` | Clave API de Brevo (`xkeysib-…`) |
+| `BREVO_SENDER` | Remitente verificado en Brevo (si se omite, usa `SMTP_FROM`) |
 | `SMTP_HOST` | `smtp.gmail.com` |
 | `SMTP_PORT` | `465` |
 | `SMTP_USER` | Dirección Gmail completa |
 | `SMTP_PASS` | Contraseña de aplicación |
 | `SMTP_FROM` | Dirección remitente (si se omite, usa `SMTP_USER`) |
 
-No uses la contraseña normal de Gmail ni compartas `SMTP_PASS`.
+No uses la contraseña normal de Gmail ni compartas estas claves.
 
-## Clave local de cifrado
+## Clave de cifrado
 
-La contraseña guardada en la base se cifra con AES-256-GCM. Si no se define
-`EMAIL_ENCRYPTION_KEY`, el backend genera una clave de 32 bytes y la guarda fuera
-del repositorio en `~/.agrogestion/email-encryption.key`, con permisos `0600`.
-`EMAIL_ENCRYPTION_KEY_FILE` permite elegir otra ruta. En un hosting con disco
-efímero, configura una ruta persistente o define `EMAIL_ENCRYPTION_KEY` con una
-clave estable de 32 bytes codificada en hexadecimal (64 caracteres) o base64.
-La variable de entorno tiene prioridad sobre el archivo.
+La contraseña o clave API guardada en la base se cifra con AES-256-GCM. La clave
+de cifrado se obtiene así, en orden:
 
-Conserva una copia segura de la clave. Si se pierde o se reemplaza, la contraseña
-cifrada existente no se podrá recuperar; el sistema desactivará esa configuración
-y pedirá guardarla de nuevo. El archivo de clave nunca debe subirse al
-repositorio.
-Hay que aplicar manualmente la migración 004 antes de guardar desde el panel.
-La clave se guarda por defecto en ~/.agrogestion/email-encryption.key. En Render u otro hosting con disco efímero, configura almacenamiento persistente o una EMAIL_ENCRYPTION_KEY estable; si se pierde o cambia la clave, habrá que volver a guardar la contraseña de aplicación.
+1. `EMAIL_ENCRYPTION_KEY`: 32 bytes en hexadecimal (64 caracteres) o base64.
+2. `EMAIL_ENCRYPTION_KEY_FILE`: ruta a un archivo con la clave.
+3. Si no hay ninguna, se **deriva de `ACCESS_TOKEN_SECRET` y `REFRESH_TOKEN_SECRET`**.
+   No usa el disco, así que sobrevive a los redespliegues de Render. Define esos
+   secretos en Render (si faltan, se usan los valores por defecto del código).
+
+Si la clave cambia, la contraseña guardada no se podrá descifrar: el panel lo
+indicará y bastará con escribirla de nuevo y guardar. Las versiones anteriores
+guardaban la clave en `~/.agrogestion/email-encryption.key`; esa clave se sigue
+aceptando para descifrar y, al guardar, se vuelve a cifrar con la actual.
+
 La interfaz usa el correo remitente como usuario SMTP, adecuado para Gmail. Si tu servidor requiere un usuario SMTP distinto, habría que añadir ese campo.

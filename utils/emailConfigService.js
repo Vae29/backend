@@ -3,11 +3,16 @@ import { chmod, mkdir, open, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import pool from '../config/db.js';
+import { JWT_CONFIG } from '../config/jwt.js';
 
 const CONFIG_ID = 1;
 const DEFAULT_HOST = 'smtp.gmail.com';
 const DEFAULT_PORT = 465;
 const TABLE_MISSING_CACHE_MS = 30_000;
+const LEGACY_KEY_PATH = path.join(homedir(), '.agrogestion', 'email-encryption.key');
+
+export const EMAIL_PROVIDERS = ['smtp', 'brevo'];
+export const BREVO_HOST = 'api.brevo.com';
 
 let encryptionKeyPromise;
 let tableMissingUntil = 0;
@@ -16,15 +21,15 @@ let missingMailConfigWarned = false;
 let databaseReadWarned = false;
 
 export class EmailConfigStorageUnavailableError extends Error {
-  constructor() {
-    super('La tabla de configuración de correo no está disponible. Aplica la migración 004.');
+  constructor(message = 'La tabla de configuración de correo no está disponible. Aplica la migración 004.') {
+    super(message);
     this.name = 'EmailConfigStorageUnavailableError';
   }
 }
 
 export class EmailConfigDecryptionError extends Error {
   constructor() {
-    super('La contraseña de aplicación no se pudo descifrar; vuelve a guardarla.');
+    super('La contraseña o clave guardada no se pudo descifrar; vuelve a escribirla y guarda.');
     this.name = 'EmailConfigDecryptionError';
   }
 }
@@ -33,20 +38,28 @@ function isMissingConfigTable(error) {
   return error?.code === '42P01';
 }
 
+function isMissingColumn(error) {
+  return error?.code === '42703';
+}
+
 function reportMissingConfigTable() {
   tableMissingUntil = Date.now() + TABLE_MISSING_CACHE_MS;
   if (!tableMissingWarned) {
-    console.warn('[Correo] No existe public.configuracion_correo; se usarán las variables SMTP como respaldo.');
+    console.warn('[Correo] No existe public.configuracion_correo; se usarán las variables de entorno como respaldo.');
     tableMissingWarned = true;
   }
 }
 
 function reportDatabaseReadFallback() {
   if (!databaseReadWarned) {
-    console.warn('[Correo] No se pudo consultar la configuración guardada; se verificará el respaldo SMTP.');
+    console.warn('[Correo] No se pudo consultar la configuración guardada; se verificará el respaldo por variables de entorno.');
     databaseReadWarned = true;
   }
 }
+
+/* =========================
+   Clave de cifrado
+   ========================= */
 
 function decodeEncryptionKey(value) {
   const trimmed = value.trim();
@@ -69,15 +82,22 @@ function decodeEncryptionKey(value) {
   return key;
 }
 
-async function loadEncryptionKey() {
-  if (process.env.EMAIL_ENCRYPTION_KEY) {
-    return decodeEncryptionKey(process.env.EMAIL_ENCRYPTION_KEY);
-  }
+/**
+ * Clave estable derivada de los secretos de sesión (ACCESS/REFRESH_TOKEN_SECRET).
+ * No depende del disco, así que sobrevive a redespliegues en hostings efímeros
+ * como Render. Cambia solo si se cambian esos secretos.
+ */
+export function deriveKeyFromSecrets(accessSecret, refreshSecret) {
+  return Buffer.from(crypto.hkdfSync(
+    'sha256',
+    `${accessSecret}|${refreshSecret}`,
+    'agrogestion',
+    'configuracion-correo/v1',
+    32,
+  ));
+}
 
-  const keyPath = process.env.EMAIL_ENCRYPTION_KEY_FILE
-    ? path.resolve(process.env.EMAIL_ENCRYPTION_KEY_FILE)
-    : path.join(homedir(), '.agrogestion', 'email-encryption.key');
-
+async function loadKeyFromFile(keyPath) {
   await mkdir(path.dirname(keyPath), { recursive: true, mode: 0o700 });
   try {
     const contents = await readFile(keyPath, 'utf8');
@@ -109,11 +129,40 @@ async function loadEncryptionKey() {
   return key;
 }
 
+async function loadEncryptionKey() {
+  if (process.env.EMAIL_ENCRYPTION_KEY) {
+    try {
+      return decodeEncryptionKey(process.env.EMAIL_ENCRYPTION_KEY);
+    } catch (error) {
+      console.error(`[Correo] ${error.message} Se usará la clave derivada de los secretos de sesión.`);
+    }
+  } else if (process.env.EMAIL_ENCRYPTION_KEY_FILE) {
+    return loadKeyFromFile(path.resolve(process.env.EMAIL_ENCRYPTION_KEY_FILE));
+  }
+  if (!process.env.ACCESS_TOKEN_SECRET || !process.env.REFRESH_TOKEN_SECRET) {
+    console.warn('[Correo] Se usan los secretos de sesión por defecto para cifrar; define EMAIL_ENCRYPTION_KEY o ACCESS_TOKEN_SECRET/REFRESH_TOKEN_SECRET en el servidor.');
+  }
+  return deriveKeyFromSecrets(JWT_CONFIG.ACCESS_TOKEN_SECRET, JWT_CONFIG.REFRESH_TOKEN_SECRET);
+}
+
 export function initializeEmailEncryptionKey() {
   if (!encryptionKeyPromise) {
-    encryptionKeyPromise = loadEncryptionKey();
+    // Si falla, no se guarda el rechazo: el siguiente intento vuelve a probar.
+    encryptionKeyPromise = loadEncryptionKey().catch((error) => {
+      encryptionKeyPromise = undefined;
+      throw error;
+    });
   }
   return encryptionKeyPromise;
+}
+
+// Clave que generaban versiones anteriores en el disco local (solo para descifrar).
+async function readLegacyKey() {
+  try {
+    return decodeEncryptionKey(await readFile(LEGACY_KEY_PATH, 'utf8'));
+  } catch {
+    return null;
+  }
 }
 
 export function encryptSecretWithKey(value, key) {
@@ -149,19 +198,32 @@ async function encryptSecret(value) {
 }
 
 async function decryptSecret(row) {
-  try {
-    return decryptSecretWithKey(row, await initializeEmailEncryptionKey());
-  } catch {
-    throw new EmailConfigDecryptionError();
+  const keys = [await initializeEmailEncryptionKey().catch(() => null)];
+  const legacy = await readLegacyKey();
+  if (legacy) keys.push(legacy);
+  for (const key of keys.filter(Boolean)) {
+    try {
+      return decryptSecretWithKey(row, key);
+    } catch {
+      // Se intenta con la siguiente clave.
+    }
   }
+  throw new EmailConfigDecryptionError();
 }
 
 export function normalizeApplicationPassword(value) {
   return String(value || '').replace(/\s/g, '');
 }
 
+/* =========================
+   Lectura de la configuración
+   ========================= */
+
+const rowProvider = (row) => (EMAIL_PROVIDERS.includes(row?.proveedor) ? row.proveedor : 'smtp');
+
 function mapConfigRow(row) {
   return {
+    proveedor: rowProvider(row),
     remitente: row.remitente,
     host: row.host,
     puerto: Number(row.puerto),
@@ -181,12 +243,9 @@ async function readConfigRow(client = pool) {
   }
 
   try {
+    // SELECT * para funcionar antes y después de la migración que agrega "proveedor".
     const result = await client.query(
-      `SELECT id, remitente, host, puerto, secure, usuario,
-              password_cifrada, password_iv, password_auth_tag,
-              activo, ultimo_error, ultimo_envio_ok, actualizado_por, actualizado_en
-         FROM public.configuracion_correo
-        WHERE id = $1`,
+      'SELECT * FROM public.configuracion_correo WHERE id = $1',
       [CONFIG_ID],
     );
     return { available: true, row: result.rows[0] || null };
@@ -199,7 +258,27 @@ async function readConfigRow(client = pool) {
   }
 }
 
+/**
+ * Respaldo por variables de entorno (útil en Render):
+ * - Brevo: BREVO_API_KEY + BREVO_SENDER (o SMTP_FROM).
+ * - SMTP:  SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, SMTP_FROM.
+ */
 export function getEnvironmentMailSettings(environment = process.env) {
+  const brevoKey = environment.BREVO_API_KEY?.trim();
+  const brevoSender = (environment.BREVO_SENDER || environment.SMTP_FROM || '').trim();
+  if (brevoKey && brevoSender) {
+    return {
+      provider: 'brevo',
+      host: BREVO_HOST,
+      port: 443,
+      secure: true,
+      user: brevoSender,
+      pass: brevoKey,
+      from: brevoSender,
+      source: 'environment',
+    };
+  }
+
   const host = environment.SMTP_HOST?.trim();
   const user = environment.SMTP_USER?.trim();
   const from = (environment.SMTP_FROM || environment.SMTP_USER || '').trim();
@@ -210,7 +289,7 @@ export function getEnvironmentMailSettings(environment = process.env) {
   if (!host || !user || !from || !pass || !Number.isInteger(port) || port < 1 || port > 65535) {
     return null;
   }
-  return { host, port, secure: port === 465, user, pass, from, source: 'environment' };
+  return { provider: 'smtp', host, port, secure: port === 465, user, pass, from, source: 'environment' };
 }
 
 async function markConfigInactive(message) {
@@ -231,6 +310,7 @@ async function markConfigInactive(message) {
 async function getDecryptedSettings(row) {
   try {
     return {
+      provider: rowProvider(row),
       host: row.host,
       port: Number(row.puerto),
       secure: row.secure,
@@ -240,19 +320,20 @@ async function getDecryptedSettings(row) {
       source: 'database',
     };
   } catch {
-    await markConfigInactive('No se pudo descifrar la contraseña de aplicación; vuelve a guardarla.');
+    await markConfigInactive('No se pudo descifrar la contraseña o clave guardada; vuelve a escribirla y guarda.');
     return null;
   }
 }
 
 export async function getAdminEmailConfig() {
   const { available, row } = await readConfigRow();
+  const environment = getEnvironmentMailSettings();
   if (!row) {
-    const environment = getEnvironmentMailSettings();
     return {
+      proveedor: environment?.provider || 'brevo',
       remitente: environment?.from || '',
-      host: environment?.host || DEFAULT_HOST,
-      puerto: environment?.port || DEFAULT_PORT,
+      host: environment?.provider === 'smtp' ? environment.host : DEFAULT_HOST,
+      puerto: environment?.provider === 'smtp' ? environment.port : DEFAULT_PORT,
       secure: environment?.secure ?? true,
       usuario: environment?.user || '',
       activo: Boolean(environment),
@@ -270,7 +351,7 @@ export async function getAdminEmailConfig() {
     const decrypted = await getDecryptedSettings(row);
     if (!decrypted) {
       config.activo = false;
-      config.ultimo_error = 'No se pudo descifrar la contraseña de aplicación; vuelve a guardarla.';
+      config.ultimo_error = 'No se pudo descifrar la contraseña o clave guardada; vuelve a escribirla y guarda.';
       config.tieneClave = false;
     }
   }
@@ -279,7 +360,7 @@ export async function getAdminEmailConfig() {
     ...config,
     storageAvailable: true,
     fuente: 'database',
-    respaldoActivo: Boolean(getEnvironmentMailSettings()),
+    respaldoActivo: Boolean(environment),
   };
 }
 
@@ -296,13 +377,13 @@ export async function isPasswordResetEmailAvailable() {
         return true;
       }
     } else {
-      await markConfigInactive('No se encontró la contraseña de aplicación; vuelve a guardarla.');
+      await markConfigInactive('No se encontró la contraseña o clave; vuelve a guardarla.');
     }
   }
 
   const available = Boolean(getEnvironmentMailSettings());
   if (!available && !missingMailConfigWarned) {
-    console.warn('[Correo] No hay una configuración SMTP válida para la recuperación de contraseña.');
+    console.warn('[Correo] No hay una configuración de correo válida para la recuperación de contraseña.');
     missingMailConfigWarned = true;
   }
   return available;
@@ -328,10 +409,10 @@ export async function getActiveEmailTransportSettings() {
   }
 
   if (!missingMailConfigWarned) {
-    console.warn('[Correo] No hay una configuración SMTP válida para la recuperación de contraseña.');
+    console.warn('[Correo] No hay una configuración de correo válida para la recuperación de contraseña.');
     missingMailConfigWarned = true;
   }
-  throw new Error('No hay una configuración de correo válida.');
+  throw Object.assign(new Error('No hay una configuración de correo activa.'), { code: 'NO_CONFIG' });
 }
 
 export async function getConfiguredEmailTransportSettings() {
@@ -348,6 +429,10 @@ export async function getConfiguredEmailTransportSettings() {
   }
   return settings;
 }
+
+/* =========================
+   Escritura
+   ========================= */
 
 async function insertAdminAudit(client, { userId, ip, action, description }) {
   await client.query(
@@ -373,28 +458,29 @@ export async function saveAdminEmailConfig(config, { userId, ip }) {
       throw new EmailConfigStorageUnavailableError();
     }
 
+    // La contraseña/clave guardada solo se reutiliza si no cambia el proveedor.
+    const sameProvider = rowProvider(previous) === config.proveedor;
     let encrypted;
     if (config.password) {
       encrypted = await encryptSecret(config.password);
-    } else if (previous?.password_cifrada && previous?.password_iv && previous?.password_auth_tag) {
-      await decryptSecret(previous);
-      encrypted = {
-        password_cifrada: previous.password_cifrada,
-        password_iv: previous.password_iv,
-        password_auth_tag: previous.password_auth_tag,
-      };
+    } else if (sameProvider && previous?.password_cifrada && previous?.password_iv && previous?.password_auth_tag) {
+      // Se vuelve a cifrar con la clave actual (sirve para migrar desde la clave anterior en disco).
+      encrypted = await encryptSecret(await decryptSecret(previous));
     } else {
-      throw new Error('Ingresa una contraseña de aplicación para guardar la configuración.');
+      throw new Error(config.proveedor === 'brevo'
+        ? 'Ingresa la clave API de Brevo para guardar la configuración.'
+        : 'Ingresa una contraseña de aplicación para guardar la configuración.');
     }
 
     await client.query(
       `INSERT INTO public.configuracion_correo
-         (id, remitente, host, puerto, secure, usuario,
+         (id, proveedor, remitente, host, puerto, secure, usuario,
           password_cifrada, password_iv, password_auth_tag, activo,
           ultimo_error, ultimo_envio_ok, actualizado_por, actualizado_en)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, FALSE, NULL, NULL, $10, CURRENT_TIMESTAMP)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE, NULL, NULL, $11, CURRENT_TIMESTAMP)
        ON CONFLICT (id) DO UPDATE
-         SET remitente = EXCLUDED.remitente,
+         SET proveedor = EXCLUDED.proveedor,
+             remitente = EXCLUDED.remitente,
              host = EXCLUDED.host,
              puerto = EXCLUDED.puerto,
              secure = EXCLUDED.secure,
@@ -409,6 +495,7 @@ export async function saveAdminEmailConfig(config, { userId, ip }) {
              actualizado_en = CURRENT_TIMESTAMP`,
       [
         CONFIG_ID,
+        config.proveedor,
         config.remitente,
         config.host,
         config.puerto,
@@ -424,7 +511,7 @@ export async function saveAdminEmailConfig(config, { userId, ip }) {
       userId,
       ip,
       action: 'CONFIGURACION_CORREO',
-      description: 'Configuración de correo actualizada; queda inactiva hasta probar el envío.',
+      description: `Configuración de correo actualizada (${config.proveedor === 'brevo' ? 'Brevo' : 'SMTP'}).`,
     });
     await client.query('COMMIT');
   } catch (error) {
@@ -435,9 +522,33 @@ export async function saveAdminEmailConfig(config, { userId, ip }) {
       reportMissingConfigTable();
       throw new EmailConfigStorageUnavailableError();
     }
+    if (isMissingColumn(error)) {
+      throw new EmailConfigStorageUnavailableError(
+        'Falta aplicar en la base de datos el script migracion_correo_proveedor.sql.',
+      );
+    }
     throw error;
   } finally {
     client.release();
+  }
+  return getAdminEmailConfig();
+}
+
+// Resultado de verificar las credenciales al guardar: activa o deja el error.
+export async function recordEmailConfigVerification({ success, errorMessage }) {
+  try {
+    await pool.query(
+      `UPDATE public.configuracion_correo
+          SET activo = $1,
+              ultimo_error = $2,
+              actualizado_en = CURRENT_TIMESTAMP
+        WHERE id = $3`,
+      [success, success ? null : errorMessage, CONFIG_ID],
+    );
+  } catch (error) {
+    if (!isMissingConfigTable(error)) {
+      console.error('[Correo] No se pudo guardar el resultado de la verificación.');
+    }
   }
   return getAdminEmailConfig();
 }
@@ -526,18 +637,43 @@ export async function recordEmailDeliverySuccess(source) {
   }
 }
 
+/* =========================
+   Mensajes de error
+   ========================= */
+
+const SMTP_NETWORK_CODES = ['ETIMEDOUT', 'ECONNECTION', 'ESOCKET', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH'];
+
 export function translateEmailError(error) {
   const code = String(error?.code || '').toUpperCase();
+  const detail = String(error?.brevoMessage || error?.message || '');
+
+  if (code === 'NO_CONFIG') {
+    return 'No hay un correo de recuperación activo. Configúralo en Configuración → Correo de recuperación.';
+  }
+  if (code === 'BREVO_IP') {
+    return 'Brevo bloqueó la IP del servidor. En Brevo entra a Seguridad → IPs autorizadas y desactiva el bloqueo de IPs desconocidas.';
+  }
+  if (code === 'BREVO_AUTH') {
+    return 'Brevo rechazó la clave API. Revisa que la copiaste completa (empieza por "xkeysib-").';
+  }
+  if (code === 'BREVO_SENDER') {
+    return 'El correo remitente no está verificado en Brevo. Verifícalo en Brevo → Remitentes y dominios.';
+  }
+  if (code === 'BREVO_NETWORK') {
+    return 'No se pudo conectar con Brevo. Inténtalo de nuevo en unos minutos.';
+  }
+  if (code.startsWith('BREVO_HTTP')) {
+    return `Brevo no aceptó el envío${detail ? `: ${detail.slice(0, 160)}` : '.'}`;
+  }
+
   const response = String(error?.response || '');
   const responseCode = Number(error?.responseCode || response.match(/\b\d{3}\b/)?.[0]);
   if (code === 'EAUTH' || responseCode === 535 || responseCode === 534) {
     return 'Gmail rechazó la contraseña; usa una contraseña de aplicación';
   }
-  if (
-    ['ETIMEDOUT', 'ECONNECTION', 'ESOCKET', 'ECONNREFUSED', 'ECONNRESET', 'EHOSTUNREACH', 'ENETUNREACH']
-      .includes(code)
-  ) {
-    return 'No se pudo conectar con el servidor de correo';
+  if (SMTP_NETWORK_CODES.includes(code)) {
+    return 'No se pudo conectar con el servidor de correo. Si el backend está en el plan gratuito de Render, '
+      + 'Render bloquea SMTP (puertos 25, 465 y 587): elige el proveedor Brevo.';
   }
   return 'No se pudo enviar el correo. Revisa la configuración e inténtalo de nuevo.';
 }

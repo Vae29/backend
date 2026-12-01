@@ -85,9 +85,10 @@ test('SMTP errors are translated and logs redact credentials', () => {
     'Gmail rechazó la contraseña; usa una contraseña de aplicación',
   );
   assert.equal(
-    translateEmailError(timeoutError),
-    'No se pudo conectar con el servidor de correo',
+    translateEmailError(timeoutError).startsWith('No se pudo conectar con el servidor de correo.'),
+    true,
   );
+  assert.match(translateEmailError(timeoutError), /Render bloquea SMTP/);
   assert.equal(
     safeEmailErrorLog(
       new Error('Rejected password app-secret for smtp-user@example.com'),
@@ -106,6 +107,7 @@ test('environment SMTP variables remain a valid fallback', () => {
       SMTP_PASS: 'application-password',
     }),
     {
+      provider: 'smtp',
       host: 'smtp.gmail.com',
       port: 465,
       secure: true,
