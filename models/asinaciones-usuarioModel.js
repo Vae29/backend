@@ -28,6 +28,72 @@ async function hasPublicColumn(tableName, columnName) {
   return Boolean(result.rows[0]?.available)
 }
 
+/**
+ * Columnas del autor de un registro (creado_por) para cosecha y etapa_cultivo.
+ * Si la migración 010 todavía no se aplicó, devuelve NULL sin romper la consulta.
+ */
+async function creatorProjection(tableName, alias) {
+  if (!(await hasPublicColumn(tableName, 'creado_por'))) {
+    return {
+      columns: 'NULL::integer AS "creadoPor", NULL::text AS "creadoPorNombre"',
+      join: '',
+    }
+  }
+  return {
+    columns: `${alias}.creado_por AS "creadoPor",
+           NULLIF(btrim(COALESCE(autor.primer_nombre, '') || ' ' || COALESCE(autor.primer_apellido, '')), '') AS "creadoPorNombre"`,
+    join: `LEFT JOIN public.usuario autor ON autor.id_usuario = ${alias}.creado_por`,
+  }
+}
+
+const RECORD_OWNER_SOURCES = {
+  costo: { table: 'costo', idColumn: 'idcosto', ownerColumn: 'id_usuario', auditTable: 'costo' },
+  cosecha: { table: 'cosecha', idColumn: 'idcosecha', ownerColumn: 'creado_por', auditTable: 'cosecha' },
+  etapa: { table: 'etapa_cultivo', idColumn: 'idetapacultivo', ownerColumn: 'creado_por', auditTable: 'etapa_cultivo' },
+}
+
+/**
+ * Autor y cultivo de un registro. Si el registro no tiene autor guardado,
+ * se busca en la auditoría quién lo creó. Devuelve null si el registro no existe.
+ */
+export async function fetchRecordOwner(kind, id) {
+  const source = RECORD_OWNER_SOURCES[kind]
+  if (!source) throw new Error(`Tipo de registro desconocido: ${kind}`)
+  const hasOwnerColumn = await hasPublicColumn(source.table, source.ownerColumn)
+  const ownerExpression = hasOwnerColumn ? `t.${source.ownerColumn}` : 'NULL::integer'
+  const result = await pool.query(
+    `SELECT t.idcultivo,
+            COALESCE(
+              ${ownerExpression},
+              (SELECT a.usuario_id
+                 FROM public.auditoria a
+                WHERE a.tabla_afectada = $2
+                  AND a.registro_id = t.${source.idColumn}
+                  AND a.accion = 'CREACION'
+                ORDER BY a.fecha
+                LIMIT 1)
+            ) AS owner_id
+       FROM public.${source.table} t
+      WHERE t.${source.idColumn} = $1`,
+    [id, source.auditTable]
+  )
+  const row = result.rows[0]
+  if (!row) return null
+  return {
+    idcultivo: row.idcultivo == null ? null : Number(row.idcultivo),
+    ownerId: row.owner_id == null ? null : Number(row.owner_id),
+  }
+}
+
+// ¿El cultivo está asignado al usuario (tabla usuario_cultivo)?
+export async function isCultivoAssignedToUser(idUsuario, idcultivo) {
+  const result = await pool.query(
+    'SELECT 1 FROM usuario_cultivo WHERE id_usuario = $1 AND idcultivo = $2 LIMIT 1',
+    [idUsuario, idcultivo]
+  )
+  return result.rows.length > 0
+}
+
 async function materiaPrimaDetailsProjection() {
   const migration = await pool.query(
     `SELECT to_regclass('public.costo_insumo_detalle') IS NOT NULL AS available`
@@ -211,11 +277,24 @@ export async function fetchCultivosPorUsuario(idUsuario, fincaId = null, estado 
          e.nombre AS estado,
          c.idestadocultivo AS idestado,
          c.idfinca,
-         f.nombre AS finca_nombre
+         f.nombre AS finca_nombre,
+         etapa_actual.nombre AS "etapaActual",
+         etapa_actual.id AS "etapaActualId"
        FROM cultivo c
        LEFT JOIN tipos_cultivo tc ON c.idtipocultivo = tc.idtipocultivo
        LEFT JOIN estado_cultivo e ON c.idestadocultivo = e.idestadocultivo
        LEFT JOIN finca f ON c.idfinca = f.idfinca
+       LEFT JOIN LATERAL (
+         SELECT ec.idetapacultivo AS id, et.nombre_etapa AS nombre
+         FROM etapa_cultivo ec
+         JOIN etapas et ON et.idetapa = ec.idetapa
+         JOIN estado_cultivo ee ON ee.idestadocultivo = ec.idestadocultivo
+         WHERE ec.idcultivo = c.idcultivo
+           AND ec.estado_registro = 1
+           AND lower(btrim(ee.nombre)) = 'en proceso'
+         ORDER BY ec.fecha_inicio DESC, ec.idetapacultivo DESC
+         LIMIT 1
+       ) etapa_actual ON TRUE
        INNER JOIN usuario_cultivo uc ON uc.idcultivo = c.idcultivo
        WHERE uc.id_usuario = $1
          AND c.estado_registro = $2
@@ -276,6 +355,7 @@ export async function fetchCultivoDetalleById(idcultivo) {
         co.valor,
         ${detailProjection},
         COALESCE(u.primer_nombre || ' ' || u.primer_apellido, '') AS usuario,
+        co.id_usuario AS "creadoPor",
         sc.idsubcategoria AS "subcategoriaId",
         sc.nombre AS subcategoria,
         cc.idcategoria AS "categoriaId",
@@ -340,6 +420,7 @@ export async function fetchCostosPorFinca(idfinca) {
 
 export async function fetchEtapasPorCultivo(idcultivo) {
   try {
+    const autor = await creatorProjection('etapa_cultivo', 'ec')
     const result = await pool.query(
       `SELECT
          ec.idetapacultivo AS id,
@@ -350,10 +431,12 @@ export async function fetchEtapasPorCultivo(idcultivo) {
          ec.idestadocultivo AS idestado,
          e.nombre AS estado,
          CASE WHEN ec.estado_registro = 1 THEN 'ACTIVO' ELSE 'ANULADO' END AS estado_registro,
-         ec.estado_registro = 1 AS activo
+         ec.estado_registro = 1 AS activo,
+         ${autor.columns}
        FROM etapa_cultivo ec
        LEFT JOIN etapas et ON ec.idetapa = et.idetapa
        LEFT JOIN estado_cultivo e ON ec.idestadocultivo = e.idestadocultivo
+       ${autor.join}
        WHERE ec.idcultivo = $1
        ORDER BY ec.fecha_inicio DESC`,
       [idcultivo]
@@ -939,6 +1022,7 @@ export async function validateCultivoCanAddCosecha(idcultivo) {
 
 export async function fetchCosechasPorCultivo(idcultivo) {
   try {
+    const autor = await creatorProjection('cosecha', 'c')
     const hasHarvestStage = await hasPublicColumn('cosecha', 'idetapa_cultivo')
     const result = hasHarvestStage
       ? await pool.query(
@@ -954,12 +1038,14 @@ export async function fetchCosechasPorCultivo(idcultivo) {
            um.nombre AS unidad,
            c.idtipoprecio AS tipoPrecioId,
            tp.nombre AS tipoPrecio,
-           CASE WHEN c.estado_registro = 1 THEN 'ACTIVO' ELSE 'ANULADO' END AS estado_registro
+           CASE WHEN c.estado_registro = 1 THEN 'ACTIVO' ELSE 'ANULADO' END AS estado_registro,
+           ${autor.columns}
          FROM public.cosecha c
          LEFT JOIN public.unidades_medidas um ON c.idunidadmedida = um.idunidadmedida
          LEFT JOIN public.tipo_precio tp ON c.idtipoprecio = tp.idtipoprecio
          LEFT JOIN public.etapa_cultivo ec ON ec.idetapacultivo = c.idetapa_cultivo
          LEFT JOIN public.etapas et ON et.idetapa = ec.idetapa
+         ${autor.join}
          WHERE c.idcultivo = $1
          ORDER BY c.fecha_cosecha DESC`,
         [idcultivo]
@@ -977,10 +1063,12 @@ export async function fetchCosechasPorCultivo(idcultivo) {
            um.nombre AS unidad,
            c.idtipoprecio AS tipoPrecioId,
            tp.nombre AS tipoPrecio,
-           CASE WHEN c.estado_registro = 1 THEN 'ACTIVO' ELSE 'ANULADO' END AS estado_registro
+           CASE WHEN c.estado_registro = 1 THEN 'ACTIVO' ELSE 'ANULADO' END AS estado_registro,
+           ${autor.columns}
          FROM public.cosecha c
          LEFT JOIN public.unidades_medidas um ON c.idunidadmedida = um.idunidadmedida
          LEFT JOIN public.tipo_precio tp ON c.idtipoprecio = tp.idtipoprecio
+         ${autor.join}
          WHERE c.idcultivo = $1
          ORDER BY c.fecha_cosecha DESC`,
         [idcultivo]
@@ -1198,14 +1286,24 @@ export async function changeCultivoState(idcultivo, nuevoEstado) {
 
 export async function changeCostoState(idcosto, nuevoEstado) {
   await assertManualMateriaPrimaNotUsed(null, idcosto, true);
-  const result = await pool.query(
-    `UPDATE costo
-     SET estado_registro = $1
-     WHERE idcosto = $2
-     RETURNING idcosto AS id,
-               CASE WHEN estado_registro = 1 THEN 'ACTIVO' ELSE 'ANULADO' END AS estado_registro`,
-    [toDatabaseRegistroState(nuevoEstado), idcosto]
-  );
+  let result;
+  try {
+    // Anular un costo de Materia Prima devuelve sus cantidades a las salidas de
+    // inventario; reanudarlo las vuelve a descontar (lo valida la BD).
+    result = await pool.query(
+      `UPDATE costo
+       SET estado_registro = $1
+       WHERE idcosto = $2
+       RETURNING idcosto AS id,
+                 CASE WHEN estado_registro = 1 THEN 'ACTIVO' ELSE 'ANULADO' END AS estado_registro`,
+      [toDatabaseRegistroState(nuevoEstado), idcosto]
+    );
+  } catch (error) {
+    if (error?.code === '23514' && error.message) {
+      throw Object.assign(new Error(error.message), { statusCode: 409 });
+    }
+    throw error;
+  }
   return result.rows[0] || null;
 }
 

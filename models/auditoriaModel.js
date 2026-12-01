@@ -52,6 +52,14 @@ export const AUDIT_ENTITIES = [
 ];
 
 const CROP_ID_FIELDS = ['idcultivo', 'cultivoId'];
+// La finca está en Colombia: los días de los filtros se interpretan en esa hora.
+// En la BD, auditoria.fecha se guarda en UTC (timestamp sin zona).
+export const AUDIT_TIMEZONE = 'America/Bogota';
+// Movimientos que el sistema hace solo al registrar otra cosa (consumos de
+// inventario de un costo, acceso al módulo al crear un usuario).
+export const AUTOMATIC_ENTITIES = ['costo_insumo_detalle', 'usuario_modulo'];
+// Fecha en ISO con "Z" para que el navegador la convierta a la hora local.
+const FECHA_ISO_UTC = `to_char(a.fecha, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
 const COST_MODULES = AUDIT_MODULES.filter((module) => module !== 'REPORTES');
 const COST_ENTITIES = AUDIT_ENTITIES.filter((entity) => entity !== 'reportes');
 // Solo eventos de las tablas del proyecto de costos, hechos por usuarios que
@@ -82,13 +90,50 @@ function buildWhere(filters) {
     clauses.push(sql.replace('?', `$${values.length}`));
   };
 
-  if (filters.fechaDesde) add('a.fecha >= ?::date', filters.fechaDesde);
-  if (filters.fechaHasta) add('a.fecha < (?::date + INTERVAL \'1 day\')', filters.fechaHasta);
+  // Inicio y fin del día en hora de Colombia, convertidos a UTC (como se guarda).
+  if (filters.fechaDesde) {
+    add(`a.fecha >= ((?::date)::timestamp AT TIME ZONE '${AUDIT_TIMEZONE}' AT TIME ZONE 'UTC')`, filters.fechaDesde);
+  }
+  if (filters.fechaHasta) {
+    add(`a.fecha < (((?::date) + 1)::timestamp AT TIME ZONE '${AUDIT_TIMEZONE}' AT TIME ZONE 'UTC')`, filters.fechaHasta);
+  }
   if (filters.usuarioId) add('a.usuario_id = ?', filters.usuarioId);
   if (filters.modulo) add('a.modulo = ?', filters.modulo);
   if (filters.accion) add('a.accion = ?', filters.accion);
   if (filters.entidad) add('a.tabla_afectada = ?', filters.entidad);
   if (filters.registroId) add('a.registro_id = ?', filters.registroId);
+  if (filters.ocultarAutomaticos) {
+    add('NOT (a.tabla_afectada = ANY(?::text[]))', AUTOMATIC_ENTITIES);
+    // El ajuste que hace el sistema justo después de crear un registro (misma transacción).
+    clauses.push(`NOT (
+      a.accion = 'ACTUALIZACION' AND EXISTS (
+        SELECT 1 FROM public.auditoria creado
+         WHERE creado.tabla_afectada = a.tabla_afectada
+           AND creado.registro_id = a.registro_id
+           AND creado.fecha = a.fecha
+           AND creado.accion = 'CREACION'
+      )
+    )`);
+    // Al guardar un usuario se quitan y se vuelven a poner sus fincas/cultivos en
+    // la misma operación: si es la misma asignación, no hubo un cambio real.
+    clauses.push(`NOT (
+      a.tabla_afectada IN ('usuario_finca', 'usuario_cultivo')
+      AND a.accion IN ('CREACION', 'ELIMINACION_FISICA')
+      AND EXISTS (
+        SELECT 1 FROM public.auditoria opuesto
+         WHERE opuesto.tabla_afectada = a.tabla_afectada
+           AND opuesto.fecha = a.fecha
+           AND opuesto.accion IN ('CREACION', 'ELIMINACION_FISICA')
+           AND opuesto.accion <> a.accion
+           AND COALESCE(opuesto.valores_nuevos, opuesto.valores_anteriores) ->> 'id_usuario'
+               = COALESCE(a.valores_nuevos, a.valores_anteriores) ->> 'id_usuario'
+           AND (COALESCE(opuesto.valores_nuevos, opuesto.valores_anteriores) ->> 'idfinca')
+               IS NOT DISTINCT FROM (COALESCE(a.valores_nuevos, a.valores_anteriores) ->> 'idfinca')
+           AND (COALESCE(opuesto.valores_nuevos, opuesto.valores_anteriores) ->> 'idcultivo')
+               IS NOT DISTINCT FROM (COALESCE(a.valores_nuevos, a.valores_anteriores) ->> 'idcultivo')
+      )
+    )`);
+  }
   if (filters.busqueda) {
     values.push(`%${filters.busqueda}%`);
     const parameter = `$${values.length}`;
@@ -113,7 +158,7 @@ export async function listAuditEvents(filters) {
   const offset = (filters.page - 1) * filters.pageSize;
   const pageValues = [...values, filters.pageSize, offset];
 
-  const [countResult, eventsResult, usersResult] = await Promise.all([
+  const [countResult, eventsResult, usersResult, summaryResult] = await Promise.all([
     pool.query(
       `SELECT COUNT(*)::integer AS total
        FROM public.auditoria a
@@ -123,7 +168,7 @@ export async function listAuditEvents(filters) {
     ),
     pool.query(
       `SELECT a.id_auditoria AS id,
-              to_char(a.fecha, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS fecha,
+              ${FECHA_ISO_UTC} AS fecha,
               a.usuario_id AS "usuarioId",
               COALESCE(
                 NULLIF(btrim(concat_ws(' ', u.primer_nombre, u.segundo_nombre, u.primer_apellido, u.segundo_apellido)), ''),
@@ -157,15 +202,34 @@ export async function listAuditEvents(filters) {
        ORDER BY nombre`,
       [COST_MODULES, COST_ENTITIES]
     ),
+    // Cuántos eventos de cada tipo hay con los filtros actuales.
+    pool.query(
+      `SELECT a.accion, COUNT(*)::integer AS total
+       FROM public.auditoria a
+       LEFT JOIN public.usuario u ON u.id_usuario = a.usuario_id
+       WHERE ${where}
+       GROUP BY a.accion`,
+      values
+    ),
   ]);
 
-  const cropNames = await getAuditCropNames(eventsResult.rows);
+  const related = eventsResult.rows.length
+    ? await getRelatedLabels(eventsResult.rows.flatMap((event) => [
+      event.valoresAnteriores,
+      event.valoresNuevos,
+      ...(event.entidad === 'cultivo' ? [{ idcultivo: event.registroId }] : []),
+    ]))
+    : {};
   const eventos = eventsResult.rows.map((event) => {
-    event.cultivo = getAuditCropName(event, cropNames);
+    event.cultivo = getAuditCropName(event, new Map(), related);
+    event.referencia = buildAuditReference(event, related);
     delete event.valoresAnteriores;
     delete event.valoresNuevos;
     return event;
   });
+  const resumen = Object.fromEntries(
+    (summaryResult?.rows || []).map((row) => [row.accion, Number(row.total) || 0])
+  );
   const total = countResult.rows[0]?.total || 0;
   return {
     eventos,
@@ -173,6 +237,7 @@ export async function listAuditEvents(filters) {
     page: filters.page,
     pageSize: filters.pageSize,
     totalPages: Math.ceil(total / filters.pageSize),
+    resumen,
     filtros: {
       usuarios: usersResult.rows,
       modulos: AUDIT_MODULES,
@@ -214,19 +279,6 @@ function getAuditCropName(event, cropNames, related = null) {
     || related?.cultivos?.[String(cropId)]
     || cropNames.get(String(cropId))
     || null;
-}
-
-async function getAuditCropNames(events) {
-  const ids = [...new Set(events.map(getAuditCropId).filter(Boolean))];
-  if (ids.length === 0) return new Map();
-
-  const result = await pool.query(
-    `SELECT idcultivo AS id, nombre
-     FROM public.cultivo
-     WHERE idcultivo = ANY($1::integer[])`,
-    [ids]
-  );
-  return new Map(result.rows.map((crop) => [String(crop.id), crop.nombre]));
 }
 
 async function getRelatedLabels(snapshots) {
@@ -309,7 +361,7 @@ async function getRelatedLabels(snapshots) {
 export async function getAuditEvent(id) {
   const result = await pool.query(
     `SELECT a.id_auditoria AS id,
-            to_char(a.fecha, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS fecha,
+            ${FECHA_ISO_UTC} AS fecha,
             a.usuario_id AS "usuarioId",
             COALESCE(
               NULLIF(btrim(concat_ws(' ', u.primer_nombre, u.segundo_nombre, u.primer_apellido, u.segundo_apellido)), ''),
@@ -340,5 +392,92 @@ export async function getAuditEvent(id) {
     ...relatedSnapshots,
   ]);
   event.cultivo = getAuditCropName(event, new Map(), event.relacionados);
+  event.referencia = buildAuditReference(event, event.relacionados);
   return event;
+}
+
+function label(map, id) {
+  if (id == null || id === '') return null;
+  return map?.[String(id)] || null;
+}
+
+function toNumber(value) {
+  if (value == null || value === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function personName(snapshot) {
+  const name = [snapshot?.primer_nombre, snapshot?.primer_apellido].filter(Boolean).join(' ').trim();
+  return name || (snapshot?.nombre ? String(snapshot.nombre) : null);
+}
+
+/**
+ * Datos legibles del registro afectado para escribir el evento en lenguaje
+ * sencillo (nombre, valor, persona, finca...). Solo usa la foto del registro
+ * guardada en la auditoría y los nombres relacionados.
+ */
+export function buildAuditReference(event, related = {}) {
+  const snap = event.valoresNuevos || event.valoresAnteriores || {};
+  const ref = {};
+  switch (event.entidad) {
+    case 'costo': {
+      const sub = label(related.subcategorias, snap.idsubcategoria);
+      ref.nombre = sub ? sub.split(' / ').pop() : null;
+      ref.categoria = sub && sub.includes(' / ') ? sub.split(' / ')[0] : null;
+      ref.valor = toNumber(snap.valor);
+      ref.descripcion = snap.descripcion || null;
+      break;
+    }
+    case 'cosecha': {
+      const cantidad = toNumber(snap.cantidad_cosechada);
+      const precio = toNumber(snap.precio_unitario);
+      ref.cantidad = cantidad;
+      ref.unidad = label(related.unidades, snap.idunidadmedida);
+      ref.valor = cantidad != null && precio != null ? cantidad * precio : null;
+      break;
+    }
+    case 'etapa_cultivo':
+      ref.nombre = label(related.etapas, snap.idetapa);
+      break;
+    case 'usuario':
+      ref.persona = personName(snap);
+      break;
+    case 'usuario_finca':
+      ref.persona = label(related.usuarios, snap.id_usuario);
+      ref.finca = label(related.fincas, snap.idfinca);
+      break;
+    case 'usuario_cultivo':
+      ref.persona = label(related.usuarios, snap.id_usuario);
+      break;
+    case 'usuario_modulo':
+    case 'usuario_modulos':
+      ref.persona = label(related.usuarios, snap.id_usuario);
+      ref.nombre = label(related.modulos, snap.idmodulo);
+      break;
+    case 'pago_mano_obra':
+      ref.persona = label(related.usuarios, snap.id_trabajador);
+      break;
+    case 'costo_insumo_detalle':
+      ref.cantidad = toNumber(snap.cantidad_utilizada);
+      ref.unidad = snap.unidad_medida || null;
+      ref.valor = toNumber(snap.subtotal);
+      break;
+    case 'prorrateo_costos_generales':
+      ref.porcentaje = toNumber(snap.porcentaje);
+      ref.finca = label(related.fincas, snap.idfinca);
+      break;
+    case 'subcategoria_costo':
+      ref.nombre = snap.nombre || null;
+      ref.categoria = label(related.categorias, snap.idcategoria);
+      break;
+    case 'reportes':
+      ref.nombre = snap.tipoReporte || null;
+      ref.formato = snap.formato || null;
+      break;
+    default:
+      ref.nombre = snap.nombre || snap.nombre_etapa || null;
+      if (snap.idfinca != null) ref.finca = label(related.fincas, snap.idfinca);
+  }
+  return Object.fromEntries(Object.entries(ref).filter(([, value]) => value != null && value !== ''));
 }

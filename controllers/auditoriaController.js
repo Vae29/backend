@@ -66,6 +66,8 @@ function normalizeFilters(query) {
     entidad,
     registroId: parsePositiveInteger(query.registroId, 'El identificador', 2147483647),
     busqueda,
+    // Por defecto se ocultan los movimientos que el sistema hace por su cuenta.
+    ocultarAutomaticos: String(query.ocultarAutomaticos ?? 'true').toLowerCase() !== 'false',
     page,
     pageSize,
   };

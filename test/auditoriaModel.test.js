@@ -64,7 +64,8 @@ test('audit list binds combinable filters and newest-first pagination', async (t
   });
 
   assert.equal(result.total, 1);
-  assert.equal(calls.length, 3);
+  // conteo, lista, usuarios y resumen por tipo de acción
+  assert.equal(calls.length, 4);
   assert.match(calls[1].sql, /ORDER BY a\.fecha DESC, a\.id_auditoria DESC/);
   assert.match(calls[1].sql, /LIMIT \$11 OFFSET \$12/);
   assert.deepEqual(calls[1].values.slice(-3), ['%abono%', 25, 25]);
@@ -96,17 +97,18 @@ test('audit list shows the crop name for crop and crop-stage records', async (t)
         ],
       };
     }
-    if (calls.length === 3) return { rows: [] };
-    return {
-      rows: [{ id: 8, nombre: 'Pimentón' }],
-    };
+    if (/jsonb_object_agg/.test(sql)) {
+      return { rows: [{ cultivos: { 7: 'Tomate', 8: 'Pimentón' } }] };
+    }
+    return { rows: [] };
   });
 
   const result = await listAuditEvents({ page: 1, pageSize: 25 });
 
   assert.deepEqual(result.eventos.map((event) => event.cultivo), ['Tomate', 'Pimentón']);
   assert.equal(Object.hasOwn(result.eventos[0], 'valoresNuevos'), false);
-  assert.deepEqual(calls[3].values, [[7, 8]]);
+  const relatedCall = calls.find(({ sql }) => /jsonb_object_agg/.test(sql));
+  assert.deepEqual(relatedCall.values[1], [7, 8]);
 });
 
 test('audit only shows events made by users of the costos module', async (t) => {
@@ -120,8 +122,8 @@ test('audit only shows events made by users of the costos module', async (t) => 
   await listAuditEvents({ page: 1, pageSize: 25 });
   await getAuditEvent(5);
 
-  // lista, conteo, desplegable de usuarios y detalle
-  assert.equal(calls.length, 4);
+  // lista, conteo, desplegable de usuarios, resumen y detalle
+  assert.equal(calls.length, 5);
   for (const { sql } of calls) {
     assert.match(sql, /FROM public\.usuario_modulo um_costos/);
     assert.match(sql, /um_costos\.id_usuario = a\.usuario_id/);

@@ -320,8 +320,8 @@ export async function getInventoryProducts(fincaId) {
 }
 
 // Salidas de Kardex de la finca que todavía tienen saldo sin asociar a costos.
-// Cada consumo registrado en costo_insumo_detalle descuenta del saldo; cuando una
-// salida se usa por completo deja de aparecer.
+// Cada consumo de un costo ACTIVO descuenta del saldo; los de costos anulados se
+// devuelven a la salida. Cuando una salida se usa por completo deja de aparecer.
 export async function getAvailableKardexOutputs(fincaId) {
   const result = await pool.query(
     `SELECT k.id_kardex AS "idKardex",
@@ -349,6 +349,7 @@ export async function getAvailableKardexOutputs(fincaId) {
      LEFT JOIN LATERAL (
        SELECT sum(d.cantidad_utilizada) AS cantidad_asociada
        FROM public.costo_insumo_detalle d
+       JOIN public.costo co ON co.idcosto = d.idcosto AND co.estado_registro = 1
        WHERE d.id_kardex = k.id_kardex
      ) usado ON TRUE
      WHERE k.tipo = 'SALIDA'

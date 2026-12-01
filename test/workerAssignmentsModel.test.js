@@ -198,8 +198,10 @@ test('harvest listing supports schemas without a stage association column', asyn
   try {
     const harvests = await fetchCosechasPorCultivo(2)
     assert.deepEqual(harvests, [{ id: 4, idcultivo: 2, etapaId: null }])
-    assert.equal(queries.length, 2)
-    assert.doesNotMatch(queries[1], /c\.idetapa_cultivo/)
+    // Comprueba creado_por e idetapa_cultivo, y luego lista.
+    assert.equal(queries.length, 3)
+    assert.doesNotMatch(queries[2], /c\.idetapa_cultivo/)
+    assert.doesNotMatch(queries[2], /c\.creado_por/)
   } finally {
     pool.query = originalQuery
   }

@@ -1,4 +1,4 @@
-import { fetchAllFincas, fetchCultivosEnProceso, fetchCultivosPorFinca, fetchCultivoDetalleById, fetchCostosPorFinca, fetchCategoriasCosto, fetchSubcategoriasPorCategoria, fetchEstadosPago, fetchEtapaEnProcesoPorCultivo, validateCultivoCanAddCosto, validateActiveEtapaForCultivo, createCosto, updateCosto, deleteCostoById, fetchTiposCultivo, fetchEstados, fetchEstadoById, createCultivo, updateCultivo, fetchCultivosPorUsuario, fetchFincasPorUsuario, deleteOrDeactivateEtapaById, deleteCultivoById, changeCultivoState, changeCostoState, changeEtapaState, changeCosechaState, fetchEtapasPorCultivo, fetchAllEtapasCatalog, validateEtapaAllowedForCultivo, validateEtapaAllowedForEtapaCultivo, finalizeEtapaEnProceso, createEtapaParaCultivo, updateEtapaParaCultivo, fetchCosechasPorCultivo, fetchUnidadesMedida, fetchTiposPrecio, validateCultivoCanAddCosecha, createCosecha, updateCosecha, deleteCosechaById, fetchCultivoLifecycle, fetchCultivoIdByEtapaCultivo, finalizeAllEtapasDeCultivo } from '../models/asinaciones-usuarioModel.js';
+import { fetchAllFincas, fetchCultivosEnProceso, fetchCultivosPorFinca, fetchCultivoDetalleById, fetchCostosPorFinca, fetchCategoriasCosto, fetchSubcategoriasPorCategoria, fetchEstadosPago, fetchEtapaEnProcesoPorCultivo, validateCultivoCanAddCosto, validateActiveEtapaForCultivo, createCosto, updateCosto, deleteCostoById, fetchTiposCultivo, fetchEstados, fetchEstadoById, createCultivo, updateCultivo, fetchCultivosPorUsuario, fetchFincasPorUsuario, deleteOrDeactivateEtapaById, deleteCultivoById, changeCultivoState, changeCostoState, changeEtapaState, changeCosechaState, fetchEtapasPorCultivo, fetchAllEtapasCatalog, validateEtapaAllowedForCultivo, validateEtapaAllowedForEtapaCultivo, finalizeEtapaEnProceso, createEtapaParaCultivo, updateEtapaParaCultivo, fetchCosechasPorCultivo, fetchUnidadesMedida, fetchTiposPrecio, validateCultivoCanAddCosecha, createCosecha, updateCosecha, deleteCosechaById, fetchCultivoLifecycle, fetchCultivoIdByEtapaCultivo, finalizeAllEtapasDeCultivo, fetchRecordOwner, isCultivoAssignedToUser } from '../models/asinaciones-usuarioModel.js';
 import { parseCurrencyValue, parseQuantityValue } from '../utils/currency.js'
 
 function sendLifecycleConflict(error, res) {
@@ -34,6 +34,41 @@ async function rejectIfCultivoCerrado(idcultivo, res) {
       success: false,
       message: `No se pueden agregar registros porque el cultivo ${situacion}. ${CULTIVO_CERRADO_MSG}`,
     })
+    return true
+  }
+  return false
+}
+
+const RECORD_LABELS = { costo: 'Costo', cosecha: 'Cosecha', etapa: 'Etapa' }
+export const NOT_OWNER_MESSAGE =
+  'Solo puedes editar o anular los registros que tú creaste. Este lo registró otra persona; pide al administrador que lo corrija.'
+export const NOT_ASSIGNED_MESSAGE = 'Este cultivo no está asignado a tu usuario.'
+
+const isWorkerRequest = (req) => req.user?.role === 'worker'
+
+/**
+ * Un trabajador solo puede editar, anular o eliminar los registros que él creó.
+ * El administrador no tiene esta restricción. Responde 404/403 y devuelve true si se rechaza.
+ */
+export async function rejectIfWorkerCannotModify(req, res, kind, id) {
+  if (!isWorkerRequest(req)) return false
+  const owner = await fetchRecordOwner(kind, id)
+  if (!owner) {
+    res.status(404).json({ success: false, message: `${RECORD_LABELS[kind] || 'Registro'} no encontrado` })
+    return true
+  }
+  if (owner.ownerId === null || owner.ownerId !== Number(req.user.id)) {
+    res.status(403).json({ success: false, message: NOT_OWNER_MESSAGE })
+    return true
+  }
+  return false
+}
+
+// Un trabajador solo registra información en los cultivos que tiene asignados.
+export async function rejectIfWorkerNotAssigned(req, res, idcultivo) {
+  if (!isWorkerRequest(req)) return false
+  if (idcultivo == null || !(await isCultivoAssignedToUser(Number(req.user.id), Number(idcultivo)))) {
+    res.status(403).json({ success: false, message: NOT_ASSIGNED_MESSAGE })
     return true
   }
   return false
@@ -376,6 +411,7 @@ export async function postCosecha(req, res) {
       })
     }
 
+    if (await rejectIfWorkerNotAssigned(req, res, cultivoId)) return
     if (await rejectIfCultivoCerrado(cultivoId, res)) return
 
     const etapaActiva = await validateCultivoCanAddCosecha(cultivoId)
@@ -425,6 +461,7 @@ export async function putCosecha(req, res) {
         missing,
       })
     }
+    if (await rejectIfWorkerCannotModify(req, res, 'cosecha', id)) return
 
     const updated = await updateCosecha(id, {
       cantidad_cosechada: cantidad,
@@ -450,6 +487,7 @@ export async function deleteCosecha(req, res) {
     if (!id || Number.isNaN(id)) {
       return res.status(400).json({ success: false, message: 'ID de cosecha inválido' })
     }
+    if (await rejectIfWorkerCannotModify(req, res, 'cosecha', id)) return
 
     const deleted = await deleteCosechaById(id)
     if (!deleted) {
@@ -511,6 +549,7 @@ export async function postEtapaPorCultivo(req, res) {
     if (!idetapa) {
       return res.status(400).json({ success: false, message: 'ID de etapa requerido' })
     }
+    if (await rejectIfWorkerNotAssigned(req, res, cultivoId)) return
     if (await rejectIfCultivoCerrado(cultivoId, res)) return
     const etapaPermitida = await validateEtapaAllowedForCultivo(cultivoId, Number(idetapa))
     if (!etapaPermitida) {
@@ -543,6 +582,7 @@ export async function putEtapaPorCultivo(req, res) {
     }
 
     const { idetapa, descripcion, idestado, forceFinalize, forceEnProceso } = req.body
+    if (await rejectIfWorkerCannotModify(req, res, 'etapa', etapaId)) return
 
     // En un cultivo que no está En proceso las etapas permanecen finalizadas.
     if (forceEnProceso || idestado !== undefined) {
@@ -601,6 +641,8 @@ export async function deleteEtapaPorCultivo(req, res) {
     if (!etapaCultivoId || Number.isNaN(etapaCultivoId)) {
       return res.status(400).json({ success: false, message: 'ID de etapa invÃ¡lido' })
     }
+
+    if (await rejectIfWorkerCannotModify(req, res, 'etapa', etapaCultivoId)) return
 
     const result = await deleteOrDeactivateEtapaById(etapaCultivoId)
     if (!result || !result.record) {
@@ -683,6 +725,8 @@ export async function postCosto(req, res) {
       })
     }
 
+    // Un trabajador solo registra costos de sus cultivos asignados (no costos generales de finca).
+    if (await rejectIfWorkerNotAssigned(req, res, parsedIdcultivo)) return
     if (parsedIdcultivo !== null && await rejectIfCultivoCerrado(parsedIdcultivo, res)) return
 
     if (parsedIdcultivo !== null && !idetapa_cultivo) {
@@ -761,6 +805,7 @@ export async function putCosto(req, res) {
         missing,
       })
     }
+    if (await rejectIfWorkerCannotModify(req, res, 'costo', idcosto)) return
 
     const updatedCosto = await updateCosto(idcosto, {
       descripcion,
@@ -799,6 +844,7 @@ export async function deleteCosto(req, res) {
     if (!idcosto || Number.isNaN(idcosto)) {
       return res.status(400).json({ success: false, message: 'ID de costo inválido' })
     }
+    if (await rejectIfWorkerCannotModify(req, res, 'costo', idcosto)) return
 
     const deleted = await deleteCostoById(idcosto)
     if (!deleted) {
@@ -936,6 +982,8 @@ export async function changeCostoStateController(req, res) {
       return res.status(401).json({ success: false, message: 'Usuario no autenticado' });
     }
 
+    if (await rejectIfWorkerCannotModify(req, res, 'costo', costoId)) return;
+
     const updated = await changeCostoState(costoId, nuevoEstado);
     if (!updated) {
       return res.status(404).json({ success: false, message: 'Costo no encontrado' });
@@ -972,6 +1020,8 @@ export async function changeEtapaStateController(req, res) {
       return res.status(401).json({ success: false, message: 'Usuario no autenticado' });
     }
 
+    if (await rejectIfWorkerCannotModify(req, res, 'etapa', etapaId)) return;
+
     const updated = await changeEtapaState(etapaId, nuevoEstado);
     if (!updated) {
       return res.status(404).json({ success: false, message: 'Etapa no encontrada' });
@@ -1004,6 +1054,8 @@ export async function changeCosechaStateController(req, res) {
     if (!usuarioId) {
       return res.status(401).json({ success: false, message: 'Usuario no autenticado' });
     }
+
+    if (await rejectIfWorkerCannotModify(req, res, 'cosecha', cosechaId)) return;
 
     const updated = await changeCosechaState(cosechaId, nuevoEstado);
     if (!updated) {
