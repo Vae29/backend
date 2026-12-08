@@ -1,6 +1,6 @@
-import ExcelJS from 'exceljs';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { buildReportWorkbook } from './reportExcelService.js';
 
 const reportLabels = {
   'por-cultivo': 'Por cultivo',
@@ -215,11 +215,6 @@ function isoDate(value) {
   return Number.isNaN(date.getTime()) ? '' : date.toISOString().slice(0, 10);
 }
 
-function excelDate(value) {
-  const normalized = isoDate(value);
-  return normalized ? new Date(`${normalized}T00:00:00.000Z`) : null;
-}
-
 function csvCell(value) {
   if (value == null) return '';
   const text = value instanceof Date ? isoDate(value) : String(value);
@@ -269,114 +264,6 @@ function reportTotals(reportType, rows, fuente = null) {
 function filterSummary(filters) {
   const entries = Object.entries(filters).filter(([, value]) => value != null && value !== '');
   return entries.length ? JSON.stringify(Object.fromEntries(entries)) : 'Sin filtros adicionales';
-}
-
-function addSummarySheet(workbook, reportType, filters, context, rowCount, totals, generatedAt, fuente = null) {
-  const isAssignmentMode = isAssignmentWorkerReport(reportType, [], fuente);
-  const sheet = workbook.addWorksheet('Resumen');
-  sheet.columns = [
-    { header: 'Dato', key: 'label', width: 28 },
-    { header: 'Valor', key: 'value', width: 80 },
-  ];
-  const values = [
-    ['Finca', context.finca],
-    ['Tipo de reporte', reportTitle(reportType, [], fuente)],
-    ['Filtros aplicados', filterSummary(filters)],
-    ['Fecha de generación', generatedAt],
-    ['Usuario', context.usuario],
-    ['Número de filas', rowCount],
-    ['Total valor COP', totals.value],
-    ['Total ingresos COP', totals.income],
-    [isAssignmentMode ? 'Total costos registrados COP' : 'Total costos COP', totals.costs],
-    ['Ganancia COP', totals.profit],
-    ['Margen', totals.margin],
-  ];
-  for (const [label, value] of values) {
-    sheet.addRow({ label, value });
-  }
-  sheet.getRow(1).font = { bold: true };
-  sheet.getColumn(2).eachCell((cell, rowNumber) => {
-    if (rowNumber >= 7 && rowNumber <= 10) cell.numFmt = '"$" #,##0';
-    if (rowNumber === 11) cell.numFmt = '0.00%';
-    if (rowNumber === 4) cell.numFmt = 'yyyy-mm-dd hh:mm';
-  });
-  sheet.getCell('B4').value = generatedAt;
-}
-
-function buildExcel(reportType, rows, filters, context, generatedAt, fuente = null) {
-  const workbook = new ExcelJS.Workbook();
-  workbook.creator = 'AgroGestión';
-  workbook.created = generatedAt;
-  workbook.calcProperties = { fullCalcOnLoad: true, forceFullCalc: true };
-  const columns = columnsFor(reportType, rows, fuente);
-  const exported = exportRows(reportType, rows, fuente);
-  const totals = reportTotals(reportType, rows, fuente);
-  addSummarySheet(workbook, reportType, filters, context, rows.length, totals, generatedAt, fuente);
-
-  const sheet = workbook.addWorksheet('Detalle');
-  sheet.columns = columns.map((column) => ({
-    header: column.header,
-    key: column.key,
-    width: column.type === 'text' ? 22 : 18,
-  }));
-  sheet.views = [{ state: 'frozen', ySplit: 1 }];
-
-  for (const [rowIndex, row] of exported.entries()) {
-    const values = columns.map((column) => {
-      if (column.formula) return null;
-      const value = row[column.key];
-      return column.type === 'date' ? excelDate(value) : value;
-    });
-    const added = sheet.addRow(values);
-    const excelRow = rowIndex + 2;
-    for (const [columnIndex, column] of columns.entries()) {
-      const cell = added.getCell(columnIndex + 1);
-      if (column.type === 'date') cell.numFmt = 'yyyy-mm-dd';
-      if (column.type === 'currency') cell.numFmt = '"$" #,##0';
-      if (column.type === 'percentagePoints') cell.numFmt = '0.0000"%"';
-      if (column.type === 'percentage') cell.numFmt = '0.00%';
-      if (!column.formula) continue;
-
-      const incomeColumn = columns.findIndex((item) => item.key === 'ingresos') + 1;
-      const costColumn = columns.findIndex((item) => item.key === 'costos') + 1;
-      const profitColumn = columns.findIndex((item) => item.key === 'ganancia') + 1;
-      const incomeLetter = sheet.getColumn(incomeColumn).letter;
-      const costLetter = sheet.getColumn(costColumn).letter;
-      const profitLetter = sheet.getColumn(profitColumn).letter;
-      cell.value = column.key === 'ganancia'
-        ? { formula: `IF(${incomeLetter}${excelRow}=0,0,${incomeLetter}${excelRow}-${costLetter}${excelRow})` }
-        : { formula: `IF(${incomeLetter}${excelRow}=0,0,${profitLetter}${excelRow}/${incomeLetter}${excelRow})` };
-    }
-  }
-
-  const firstDataRow = 2;
-  const lastDataRow = rows.length + 1;
-  const totalsRow = sheet.addRow(columns.map((column, index) => {
-    if (index === 0) return 'TOTAL';
-    if (['valor', 'ingresos', 'costos', 'costos_registrados', 'ganancia'].includes(column.key) && rows.length) {
-      const letter = sheet.getColumn(index + 1).letter;
-      return { formula: `SUBTOTAL(109,${letter}${firstDataRow}:${letter}${lastDataRow})` };
-    }
-    if (column.key === 'margen' && rows.length) {
-      const incomeLetter = sheet.getColumn(columns.findIndex((item) => item.key === 'ingresos') + 1).letter;
-      const profitLetter = sheet.getColumn(columns.findIndex((item) => item.key === 'ganancia') + 1).letter;
-      return { formula: `IF(${incomeLetter}${lastDataRow + 1}=0,0,${profitLetter}${lastDataRow + 1}/${incomeLetter}${lastDataRow + 1})` };
-    }
-    return null;
-  }));
-  totalsRow.font = { bold: true };
-  for (const [index, column] of columns.entries()) {
-    const cell = totalsRow.getCell(index + 1);
-    if (column.type === 'currency') cell.numFmt = '"$" #,##0';
-    if (column.type === 'percentage') cell.numFmt = '0.00%';
-  }
-  if (rows.length) {
-    sheet.autoFilter = {
-      from: { row: 1, column: 1 },
-      to: { row: lastDataRow, column: columns.length },
-    };
-  }
-  return workbook.xlsx.writeBuffer();
 }
 
 function formattedValue(reportType, row, column) {
@@ -494,13 +381,6 @@ function centsValue(decimalValue) {
   return Number(sign === '-' ? -cents : cents) / 100;
 }
 
-function excelDateFromISO(value) {
-  if (!value) return null;
-  const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value));
-  if (!match) return null;
-  return new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
-}
-
 function dateForPDF(value) {
   if (!value) return '';
   const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value));
@@ -527,231 +407,6 @@ function modelTotals(model) {
     ganancia: centsValue(model.totals.ganancia),
     margen: model.totals.margen,
   };
-}
-
-function addModelSummary(workbook, model, totalRow, detailColumnLetters) {
-  const sheet = workbook.addWorksheet('Resumen');
-  sheet.columns = [
-    { width: 28 }, { width: 44 }, { width: 4 },
-    { width: 26 }, { width: 20 }, { width: 4 },
-    { width: 26 }, { width: 18 }, { width: 18 }, { width: 18 }, { width: 14 },
-  ];
-  const generated = new Intl.DateTimeFormat('es-CO', {
-    dateStyle: 'short',
-    timeStyle: 'short',
-    timeZone: 'America/Bogota',
-  }).format(new Date(model.meta.generatedAt));
-  const metadataRows = [
-    ['Razón social', model.meta.razonSocial || 'Pendiente de configurar'],
-    ['NIT', model.meta.nit || 'Pendiente de configurar'],
-    ['Finca', model.meta.finca || 'No especificada'],
-    ['Reporte', model.meta.reportName],
-    ['Periodo', `${model.meta.period.from || 'Sin inicio'} a ${model.meta.period.to || 'Sin fin'}`],
-    ['Filtros aplicados', reportFiltersText(model.meta)],
-    ['Generado', `${generated} (America/Bogota)`],
-    ['Usuario', model.meta.usuario || 'No especificado'],
-    ['Cantidad de registros', model.totals.registroCount],
-    ['Total ingresos', null],
-    ['Total costos', null],
-    ['Ganancia total', null],
-    ['Margen', null],
-    ['ID de trazabilidad', model.meta.traceId || 'No disponible'],
-  ];
-  metadataRows.forEach(([label, value], index) => {
-    sheet.getCell(index + 1, 1).value = label;
-    sheet.getCell(index + 1, 2).value = value;
-  });
-  const totals = modelTotals(model);
-  const totalRowCells = {
-    ingresos: detailColumnLetters.ingreso,
-    costos: detailColumnLetters.costo,
-    ganancia: detailColumnLetters.ganancia,
-  };
-  for (const [offset, key] of [[10, 'ingresos'], [11, 'costos'], [12, 'ganancia']]) {
-    const column = totalRowCells[key];
-    sheet.getCell(offset, 2).value = {
-      formula: `Detalle!${column}${totalRow}`,
-      result: totals[key],
-    };
-    sheet.getCell(offset, 2).numFmt = '#,##0;(#,##0)';
-  }
-  sheet.getCell(13, 2).value = {
-    formula: 'IF(B10=0,0,B12/B10)',
-    result: totals.margen,
-  };
-  sheet.getCell(13, 2).numFmt = '0.00%;(0.00%)';
-
-  sheet.getCell('D1').value = 'Costos por categoría';
-  sheet.getCell('D2').value = 'Categoría';
-  sheet.getCell('E2').value = 'Costo';
-  model.groups.byCategory.forEach((group, index) => {
-    const row = index + 3;
-    const result = centsValue(group.costos);
-    sheet.getCell(row, 4).value = group.categoria;
-    sheet.getCell(row, 5).value = {
-      formula: `SUMIFS(Detalle!${detailColumnLetters.costo}:${detailColumnLetters.costo},Detalle!${detailColumnLetters.categoria}:${detailColumnLetters.categoria},D${row})`,
-      result,
-    };
-    sheet.getCell(row, 5).numFmt = '#,##0;(#,##0)';
-  });
-
-  ['Cultivo', 'Ingresos', 'Costos', 'Ganancia', 'Margen'].forEach((header, index) => {
-    sheet.getCell(1, 7 + index).value = header;
-  });
-  model.groups.byCrop.forEach((group, index) => {
-    const row = index + 2;
-    const income = centsValue(group.ingresos);
-    const costs = centsValue(group.costos);
-    const profit = centsValue(group.ganancia);
-    sheet.getCell(row, 7).value = group.cultivo;
-    sheet.getCell(row, 8).value = {
-      formula: `SUMIFS(Detalle!${detailColumnLetters.ingreso}:${detailColumnLetters.ingreso},Detalle!${detailColumnLetters.cultivo}:${detailColumnLetters.cultivo},G${row})`,
-      result: income,
-    };
-    sheet.getCell(row, 9).value = {
-      formula: `SUMIFS(Detalle!${detailColumnLetters.costo}:${detailColumnLetters.costo},Detalle!${detailColumnLetters.cultivo}:${detailColumnLetters.cultivo},G${row})`,
-      result: costs,
-    };
-    sheet.getCell(row, 10).value = { formula: `H${row}-I${row}`, result: profit };
-    sheet.getCell(row, 11).value = {
-      formula: `IF(H${row}=0,0,J${row}/H${row})`,
-      result: group.margen,
-    };
-    for (const column of [8, 9, 10]) sheet.getCell(row, column).numFmt = '#,##0;(#,##0)';
-    sheet.getCell(row, 11).numFmt = '0.00%;(0.00%)';
-  });
-
-  for (const rowNumber of [1, 2]) {
-    sheet.getRow(rowNumber).font = { bold: true };
-  }
-  sheet.getRow(1).font = { bold: true, color: { argb: 'FFFFFFFF' } };
-  sheet.getCell('D1').font = { bold: true };
-  sheet.getRow(2).font = { bold: true };
-  sheet.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF395D4A' } };
-}
-
-async function buildCostsExcel(model) {
-  const workbook = new ExcelJS.Workbook();
-  workbook.creator = 'AgroGestión';
-  workbook.created = new Date(model.meta.generatedAt);
-  workbook.calcProperties = { fullCalcOnLoad: true, forceFullCalc: true };
-  const detail = workbook.addWorksheet('Detalle');
-  const columns = model.columns;
-  detail.columns = columns.map((column) => ({
-    header: column.header,
-    key: column.key,
-    width: column.width,
-  }));
-  detail.views = [{ state: 'frozen', ySplit: 1 }];
-  const columnIndex = Object.fromEntries(columns.map((column, index) => [column.key, index + 1]));
-  const letters = Object.fromEntries(columns.map((column) => [
-    column.key,
-    detail.getColumn(indexOfKey(columns, column.key) + 1).letter,
-  ]));
-
-  const tableRows = model.rows.map((row) => columns.map((column) => {
-      if (column.key === 'fecha') return excelDateFromISO(row.fecha);
-      if (column.key === 'costo' || column.key === 'ingreso' || column.key === 'valor_unitario') {
-        return row[column.key] == null ? null : centsValue(row[column.key]);
-      }
-      if (column.key === 'cantidad') return row.cantidad == null ? null : Number(row.cantidad);
-      if (column.key === 'ganancia' || column.key === 'margen') return null;
-      return row[column.key] ?? null;
-    }));
-  detail.addTable({
-    name: 'CostosDetalle',
-    ref: 'A1',
-    headerRow: true,
-    totalsRow: false,
-    style: { theme: 'TableStyleMedium4', showRowStripes: true },
-    columns: columns.map((column) => ({ name: column.header, filterButton: true })),
-    rows: tableRows,
-  });
-
-  for (const [rowIndex, row] of model.rows.entries()) {
-    const rowNumber = rowIndex + 2;
-    for (const column of columns) {
-      const cell = detail.getCell(rowNumber, columnIndex[column.key]);
-      if (column.type === 'date') cell.numFmt = 'dd/mm/yyyy';
-      if (column.type === 'money') cell.numFmt = '#,##0;(#,##0)';
-      if (column.type === 'percent') cell.numFmt = '0.00%;(0.00%)';
-      if (column.type === 'number') cell.numFmt = '#,##0.###';
-      if (column.key === 'ganancia') {
-        const incomeCell = `${letters.ingreso}${rowNumber}`;
-        const costCell = `${letters.costo}${rowNumber}`;
-        cell.value = { formula: `${incomeCell}-${costCell}`, result: centsValue(row.ganancia) };
-      }
-      if (column.key === 'margen') {
-        const incomeCell = `${letters.ingreso}${rowNumber}`;
-        const profitCell = `${letters.ganancia}${rowNumber}`;
-        cell.value = {
-          formula: `IF(${incomeCell}=0,0,${profitCell}/${incomeCell})`,
-          result: row.margen,
-        };
-      }
-    }
-  }
-
-  const firstDataRow = 2;
-  const lastDataRow = model.rows.length + 1;
-  const totalValues = columns.map((column, index) => {
-    if (column.key === 'rowId') return 'TOTAL';
-    if (column.total !== 'sum') return null;
-    const letter = detail.getColumn(index + 1).letter;
-    const resultKey = column.key === 'costo' ? 'costos' : column.key === 'ingreso' ? 'ingresos' : 'ganancia';
-    return model.rows.length
-      ? {
-          formula: `SUBTOTAL(109,${letter}${firstDataRow}:${letter}${lastDataRow})`,
-          result: centsValue(model.totals[resultKey]),
-        }
-      : { formula: 'SUM(0)', result: 0 };
-  });
-  const totalsRow = detail.addRow(totalValues);
-  totalsRow.font = { bold: true };
-  for (const column of columns) {
-    if (column.type === 'money') totalsRow.getCell(columnIndex[column.key]).numFmt = '#,##0;(#,##0)';
-    if (column.type === 'percent') totalsRow.getCell(columnIndex[column.key]).numFmt = '0.00%;(0.00%)';
-  }
-  addModelSummary(workbook, model, totalsRow.number, {
-    ingreso: letters.ingreso,
-    costo: letters.costo,
-    ganancia: letters.ganancia,
-    categoria: letters.categoria,
-    cultivo: letters.cultivo,
-    etapa: letters.etapa,
-  });
-
-  const technical = workbook.addWorksheet('Detalle técnico');
-  technical.columns = model.technicalColumns.map((column) => ({
-    header: column.header,
-    key: column.key,
-    width: column.width,
-  }));
-  technical.views = [{ state: 'frozen', ySplit: 1 }];
-  for (const row of model.rows.filter((item) => item.kind === 'cost')) {
-    technical.addRow(Object.fromEntries(model.technicalColumns.map((column) => [
-      column.key,
-      column.key === 'porcentaje_prorrateo' && row[column.key] != null
-        ? Number(row[column.key]) / 100
-        : row[column.key] ?? null,
-    ])));
-  }
-  technical.getRow(1).font = { bold: true };
-  technical.autoFilter = {
-    from: { row: 1, column: 1 },
-    to: { row: Math.max(1, technical.rowCount), column: model.technicalColumns.length },
-  };
-  for (const [index, column] of model.technicalColumns.entries()) {
-    if (column.type === 'percent') {
-      technical.getColumn(index + 1).numFmt = '0.00%;(0.00%)';
-    }
-  }
-
-  return Buffer.from(await workbook.xlsx.writeBuffer());
-}
-
-function indexOfKey(columns, key) {
-  return columns.findIndex((column) => column.key === key);
 }
 
 function pdfRowForModel(row) {
@@ -939,14 +594,24 @@ function buildCostsPdf(model) {
   return Buffer.from(doc.output('arraybuffer'));
 }
 
+const XLSX_CONTENT_TYPE = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+
 export async function generateReportExport({ reportType, format, rows, filters, context, model, fuente = null }) {
-  if (reportType === 'costos' && model && format === 'xlsx') {
-    const buffer = await buildCostsExcel(model);
+  if (format === 'xlsx') {
+    const buffer = await buildReportWorkbook({
+      reportType,
+      rows: rows || [],
+      model,
+      filters: filters || {},
+      context: context || {},
+      fuente,
+      generatedAt: model?.meta?.generatedAt ? new Date(model.meta.generatedAt) : new Date(),
+    });
     return {
       buffer,
-      contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      contentType: XLSX_CONTENT_TYPE,
       extension: 'xlsx',
-      rowCount: model.rows.length,
+      rowCount: model ? model.rows.length : (rows || []).length,
     };
   }
   if (reportType === 'costos' && model && format === 'pdf') {
@@ -963,15 +628,6 @@ export async function generateReportExport({ reportType, format, rows, filters, 
       buffer: buildCsv(reportType, rows, fuente),
       contentType: 'text/csv; charset=utf-8',
       extension: 'csv',
-      rowCount: rows.length,
-    };
-  }
-  if (format === 'xlsx') {
-    const buffer = await buildExcel(reportType, rows, filters, context, generatedAt, fuente);
-    return {
-      buffer: Buffer.from(buffer),
-      contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      extension: 'xlsx',
       rowCount: rows.length,
     };
   }

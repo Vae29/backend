@@ -35,40 +35,6 @@ test('CSV export uses UTF-8 BOM, semicolon delimiter and raw values', async () =
   assert.equal(report.rowCount, 1);
 });
 
-test('Excel export stores numeric values, formula totals and rentability formulas', async () => {
-  const report = await generateReportExport({
-    reportType: 'rentabilidad',
-    format: 'xlsx',
-    rows: [{
-      id: 8,
-      cultivo: 'Café',
-      tipo_cultivo: 'CAFÉ',
-      etapa: 'Producción',
-      fecha: '2026-03-05',
-      total_costos: '300000.25',
-      total_ingresos: '500000.50',
-      ganancia: '200000.25',
-      costo_unitario: '1500.25',
-      unidad_base: 'kg',
-    }],
-    filters: { fincaId: 1 },
-    context,
-  });
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(report.buffer);
-  const detail = workbook.getWorksheet('Detalle');
-
-  assert.equal(typeof detail.getCell('H2').value, 'number');
-  assert.equal(detail.getCell('H2').value, 300000.25);
-  assert.ok(detail.getCell('G2').value instanceof Date);
-  assert.match(detail.getCell('K2').value.formula, /^IF\(/);
-  assert.match(detail.getCell('L2').value.formula, /^IF\(/);
-  assert.match(detail.getCell('H3').value.formula, /^SUBTOTAL\(109,/);
-  assert.match(detail.getCell('K3').value.formula, /^SUBTOTAL\(109,/);
-  assert.equal(detail.autoFilter, 'A1:N2');
-  assert.ok(workbook.getWorksheet('Resumen'));
-});
-
 test('PDF export is generated from report data as a selectable-text PDF', async () => {
   const report = await generateReportExport({
     reportType: 'rentabilidad',
@@ -140,31 +106,6 @@ test('assignment worker CSV uses its title, explicit headers and registered cost
   assert.equal(report.rowCount, 2);
 });
 
-test('assignment worker Excel uses alternate title, columns and costs summary', async () => {
-  const report = await generateReportExport({
-    reportType: 'trabajador',
-    format: 'xlsx',
-    rows: assignmentWorkerRows,
-    filters: { fincaId: 1 },
-    context,
-    fuente: 'asignaciones',
-  });
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(report.buffer);
-  const detail = workbook.getWorksheet('Detalle');
-  const summary = workbook.getWorksheet('Resumen');
-
-  assert.equal(summary.getCell('B3').value, 'Trabajadores y asignaciones');
-  assert.doesNotMatch(summary.getColumn(1).values.join(' '), /Aviso/);
-  assert.ok(summary.getColumn(1).values.includes('Total costos registrados COP'));
-  assert.ok(detail.getRow(1).values.includes('Costos registrados'));
-  assert.ok(detail.getRow(1).values.includes(
-    'Producción de sus cultivos (compartida con el equipo, no individual)',
-  ));
-  assert.equal(detail.getCell('I2').value, 50000);
-  assert.equal(detail.getCell('I4').value.formula, 'SUBTOTAL(109,I2:I3)');
-});
-
 test('assignment worker PDF uses alternate report title and headings', async () => {
   const report = await generateReportExport({
     reportType: 'trabajador',
@@ -209,86 +150,6 @@ function costsModel(costRows, harvestRows = []) {
   });
 }
 
-test('costs workbook uses the shared model, formulas with cached results and separate technical detail', async () => {
-  const model = costsModel(
-    [{
-      id_cultivo: 7,
-      id_etapa_cultivo: 3,
-      cultivo: 'Café',
-      etapa: 'Cosecha',
-      categoria: 'Insumos',
-      descripcion: 'Fertilizante ñandú',
-      valor: '1250000.50',
-      fecha: '2026-10-31',
-      codigo_contable: '7105',
-      origen: 'CULTIVO',
-      porcentaje_prorrateo: null,
-      unidad_base: 'kg',
-      subcategoria: 'Fertilizantes',
-    }],
-    [{
-      id_cultivo: 7,
-      id_etapa_cultivo: 3,
-      cultivo: 'Café',
-      etapa: 'Cosecha',
-      ingreso: '2000000.75',
-      cantidad: '10',
-      precio_unitario: '200000.075',
-      fecha: '2026-10-31',
-      unidad: 'kg',
-      unidad_base: 'kg',
-    }]
-  );
-  model.meta.traceId = 'export-17';
-  const report = await generateReportExport({ reportType: 'costos', format: 'xlsx', model });
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(report.buffer);
-  const detail = workbook.getWorksheet('Detalle');
-  const summary = workbook.getWorksheet('Resumen');
-  const technical = workbook.getWorksheet('Detalle técnico');
-
-  assert.ok(detail);
-  assert.ok(summary);
-  assert.ok(technical);
-  assert.ok(detail.getTable('CostosDetalle'));
-  assert.ok(!detail.getRow(1).values.includes('Etapa'));
-  assert.ok(!detail.getRow(1).values.includes('Código contable'));
-  assert.ok(technical.getRow(1).values.includes('Etapa'));
-  assert.ok(detail.getCell('A2').value instanceof Date);
-  assert.equal(detail.getCell('A2').value.getUTCDate(), 31);
-  assert.equal(typeof detail.getCell('H2').value, 'number');
-  assert.equal(detail.getCell('H2').value, 1250000.5);
-  assert.equal(detail.getCell('D2').value, 'Fertilizante ñandú');
-  assert.equal(detail.getCell('J2').value.result, -1250000.5);
-  assert.equal(detail.getCell('J3').value.result, 2000000.75);
-  assert.match(detail.getCell('J4').value.formula, /^SUBTOTAL\(109,/);
-  assert.equal(detail.getCell('J4').value.result, 750000.25);
-  assert.equal(summary.getCell('B10').value.result, 2000000.75);
-  assert.equal(summary.getCell('B11').value.result, 1250000.5);
-  assert.equal(summary.getCell('B12').value.result, 750000.25);
-  assert.equal(summary.getCell('H2').value.result, 2000000.75);
-  assert.equal(technical.getCell('A2').value, 'C000001');
-  assert.equal(technical.getCell('B2').value, '7105');
-});
-
-test('empty costs export contains valid zero totals in Excel and a PDF', async () => {
-  const model = costsModel([]);
-  const [excelReport, pdfReport] = await Promise.all([
-    generateReportExport({ reportType: 'costos', format: 'xlsx', model }),
-    generateReportExport({ reportType: 'costos', format: 'pdf', model }),
-  ]);
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(excelReport.buffer);
-  const detail = workbook.getWorksheet('Detalle');
-
-  assert.equal(detail.getCell('H2').value.formula, 'SUM(0)');
-  assert.equal(detail.getCell('I2').value.formula, 'SUM(0)');
-  assert.equal(detail.getCell('J2').value.formula, 'SUM(0)');
-  assert.equal(pdfReport.buffer.subarray(0, 4).toString('ascii'), '%PDF');
-  assert.equal(excelReport.rowCount, 0);
-  assert.equal(pdfReport.rowCount, 0);
-});
-
 test('costs PDF is native, paginates large detail, and includes the trace ID', async () => {
   const costRows = Array.from({ length: 9999 }, (_, index) => ({
     id_cultivo: 7,
@@ -331,4 +192,265 @@ test('costs PDF is native, paginates large detail, and includes the trace ID', a
   assert.ok(pdfText.includes('9.999,00'));
   assert.ok(pdfText.includes('500,00'));
   assert.ok(pdfText.includes('9.499,00'));
+});
+
+// ---------------------------------------------------------------------------
+// Excel pensado para análisis
+// ---------------------------------------------------------------------------
+
+async function loadWorkbook(report) {
+  const workbook = new ExcelJS.Workbook();
+  await workbook.xlsx.load(report.buffer);
+  return workbook;
+}
+
+function summaryValue(sheet, label) {
+  let found;
+  sheet.eachRow((row) => {
+    if (row.getCell(1).value === label) found = row.getCell(2).value;
+  });
+  return found;
+}
+
+function headers(sheet) {
+  return sheet.getRow(4).values.filter(Boolean);
+}
+
+function sheetText(sheet) {
+  const texts = [];
+  sheet.eachRow((row) => row.eachCell((cell) => texts.push(String(cell.text ?? cell.value))));
+  return texts.join(' | ');
+}
+
+const profitRows = [
+  {
+    id: 8, cultivo: 'Café', tipo_cultivo: 'Cultivo permanente', estado: 'En Proceso', etapa: 'Cosecha',
+    total_costos: '300000.25', total_ingresos: '500000.50', ganancia: '200000.25',
+    total_produccion: '100', unidad_base: 'kg', costo_unitario: '1500.25',
+  },
+  {
+    id: 8, cultivo: 'Café', tipo_cultivo: 'Cultivo permanente', estado: 'En Proceso', etapa: 'Siembra',
+    total_costos: '100000', total_ingresos: '0', ganancia: '-100000',
+    total_produccion: null, unidad_base: null, costo_unitario: '1500.25',
+  },
+  {
+    id: 9, cultivo: 'Aguacate', tipo_cultivo: 'Frutal', estado: 'En Proceso', etapa: 'Desarrollo',
+    total_costos: '80000', total_ingresos: '0', ganancia: '-80000',
+    total_produccion: null, unidad_base: null, costo_unitario: null,
+  },
+];
+
+test('profit Excel groups stages per crop, keeps losses without sales and explains the result', async () => {
+  const report = await generateReportExport({
+    reportType: 'rentabilidad',
+    format: 'xlsx',
+    rows: profitRows,
+    filters: { fincaId: 1, fechaInicio: '2026-01-01', fechaFin: '2026-03-31' },
+    context: { ...context, filtrosTexto: ['Cultivo: Café'] },
+  });
+  const workbook = await loadWorkbook(report);
+  assert.deepEqual(workbook.worksheets.map((sheet) => sheet.name), ['Resumen', 'Por cultivo', 'Por etapa']);
+
+  const summary = workbook.getWorksheet('Resumen');
+  assert.equal(summary.getCell('A2').value, 'Finca Finca Norte');
+  assert.equal(summaryValue(summary, 'Periodo'), 'Del 1 ene 2026 al 31 mar 2026');
+  assert.equal(summaryValue(summary, 'Filtros aplicados'), 'Cultivo: Café');
+  assert.equal(summaryValue(summary, 'Ingresos (ventas de cosechas)'), 500000.5);
+  assert.equal(summaryValue(summary, 'Gastos'), 480000.25);
+  assert.equal(summaryValue(summary, 'Ganancia o pérdida'), 20000.25);
+  assert.equal(summaryValue(summary, 'Cultivos sin ventas todavía'), 1);
+  assert.match(sheetText(summary), /«Aguacate»: -\$\s?80\.000/);
+
+  const crops = workbook.getWorksheet('Por cultivo');
+  assert.ok(crops.getTable('PorCultivo'));
+  assert.deepEqual(headers(crops).slice(0, 8), [
+    'Cultivo', 'Tipo de cultivo', 'Estado', 'Ingresos (ventas)', 'Gastos',
+    'Ganancia o pérdida', 'Margen (de cada $100 vendidos)', 'Resultado',
+  ]);
+  assert.equal(crops.getCell('A5').value, 'Café');
+  assert.equal(crops.getCell('D5').value, 500000.5);
+  assert.equal(crops.getCell('E5').value, 400000.25);
+  assert.equal(crops.getCell('F5').value, 100000.25);
+  assert.equal(crops.getCell('H5').value, 'Ganancia');
+  assert.equal(crops.getCell('I5').value, 100);
+  assert.equal(crops.getCell('K5').value, 1500.25);
+  assert.equal(crops.getCell('L5').value, 5000.01);
+  // Un cultivo sin ventas debe mostrar su pérdida, no cero.
+  assert.equal(crops.getCell('A6').value, 'Aguacate');
+  assert.equal(crops.getCell('F6').value, -80000);
+  assert.equal(crops.getCell('G6').value, null);
+  assert.equal(crops.getCell('H6').value, 'Sin ventas todavía');
+  assert.equal(crops.getCell('A7').value, 'TOTAL');
+  assert.equal(crops.getCell('D7').value.formula, 'SUBTOTAL(109,D5:D6)');
+  assert.equal(crops.getCell('F7').value.result, 20000.25);
+  assert.match(crops.getCell('D5').numFmt, /\$/);
+  assert.deepEqual(crops.views[0], { ...crops.views[0], state: 'frozen', ySplit: 4 });
+
+  const stages = workbook.getWorksheet('Por etapa');
+  assert.deepEqual([stages.getCell('A5').value, stages.getCell('D5').value], ['Aguacate', 'Desarrollo']);
+  assert.deepEqual([stages.getCell('D6').value, stages.getCell('D7').value], ['Siembra', 'Cosecha']);
+});
+
+test('costs Excel has readable movements, real dates and grouped analysis sheets', async () => {
+  const model = costsModel(
+    [{
+      id_cultivo: 7, id_etapa_cultivo: 3, cultivo: 'Café', etapa: 'Cosecha', categoria: 'Insumos',
+      descripcion: 'Fertilizante ñandú', valor: '1250000.50', fecha: '2026-10-31', codigo_contable: '7105',
+      origen: 'CULTIVO', porcentaje_prorrateo: null, unidad_base: 'kg', subcategoria: 'Fertilizantes',
+    }, {
+      id_cultivo: 7, id_etapa_cultivo: null, cultivo: 'Café', etapa: null, categoria: 'Costos Indirectos',
+      descripcion: 'Energía', valor: '50000', fecha: '2026-09-15', codigo_contable: '7305',
+      origen: 'PRORRATEADO', porcentaje_prorrateo: '25.0000', unidad_base: 'kg', subcategoria: 'Energía',
+    }],
+    [{
+      id_cultivo: 7, id_etapa_cultivo: 3, cultivo: 'Café', etapa: 'Cosecha', ingreso: '2000000.75',
+      cantidad: '10', precio_unitario: '200000.075', fecha: '2026-10-31', unidad: 'kg', unidad_base: 'kg',
+    }]
+  );
+  const report = await generateReportExport({
+    reportType: 'costos',
+    format: 'xlsx',
+    model,
+    filters: { fincaId: 1, fechaInicio: '2026-10-01', fechaFin: '2026-10-31' },
+    context,
+  });
+  const workbook = await loadWorkbook(report);
+  assert.deepEqual(
+    workbook.worksheets.map((sheet) => sheet.name),
+    ['Resumen', 'Movimientos', 'Por cultivo', 'Por etapa', 'Por categoría', 'Por mes'],
+  );
+  assert.equal(report.rowCount, 3);
+
+  const summary = workbook.getWorksheet('Resumen');
+  assert.equal(summaryValue(summary, 'Ingresos (ventas de cosechas)'), 2000000.75);
+  assert.equal(summaryValue(summary, 'Gastos'), 1300000.5);
+  assert.equal(summaryValue(summary, 'Ganancia o pérdida'), 700000.25);
+  assert.match(sheetText(summary), /repartidos entre los cultivos/);
+
+  const movements = workbook.getWorksheet('Movimientos');
+  assert.ok(movements.getTable('Movimientos'));
+  const header = headers(movements);
+  for (const name of ['Fecha', 'Mes', 'Tipo', 'Cultivo', 'Etapa', 'Categoría', 'Subcategoría', 'Gasto', 'Ingreso (venta)']) {
+    assert.ok(header.includes(name), `falta la columna ${name}`);
+  }
+  assert.ok(!header.includes('ID fila'));
+  assert.ok(!header.includes('Margen %'));
+  assert.ok(movements.getCell('A5').value instanceof Date);
+  assert.equal(movements.getCell('A5').value.getUTCDate(), 31);
+  assert.equal(movements.getCell('A5').numFmt, 'dd/mm/yyyy');
+  assert.equal(movements.getCell('B5').value.getUTCDate(), 1);
+  assert.equal(movements.getCell('B5').numFmt, 'mmmm yyyy');
+  assert.equal(movements.getCell('C5').value, 'Gasto');
+  assert.equal(movements.getCell('H5').value, 'Fertilizante ñandú');
+  assert.equal(movements.getCell('L5').value, 1250000.5);
+  assert.equal(movements.getCell('N5').value, -1250000.5);
+  assert.equal(movements.getCell('O5').value, 'Gasto directo del cultivo');
+  assert.equal(movements.getCell('C6').value, 'Venta');
+  assert.equal(movements.getCell('M6').value, 2000000.75);
+  assert.equal(movements.getCell('E7').value, 'General (todas las etapas)');
+  assert.equal(movements.getCell('O7').value, 'Gasto general repartido (25 % a este cultivo)');
+  assert.equal(movements.getCell('A8').value, 'TOTAL');
+  assert.equal(movements.getCell('N8').value.formula, 'SUBTOTAL(109,N5:N7)');
+  assert.equal(movements.getCell('N8').value.result, 700000.25);
+
+  const categories = workbook.getWorksheet('Por categoría');
+  assert.deepEqual([categories.getCell('A5').value, categories.getCell('C5').value], ['Insumos', 1250000.5]);
+  assert.equal(categories.getCell('E7').value.result, 2);
+
+  const months = workbook.getWorksheet('Por mes');
+  assert.equal(months.getCell('A5').value.getUTCMonth(), 8);
+  assert.equal(months.getCell('F5').value, -50000);
+  assert.equal(months.getCell('F6').value, 700000.25);
+});
+
+test('empty costs export still opens with zero totals and a clear message', async () => {
+  const model = costsModel([]);
+  const [excelReport, pdfReport] = await Promise.all([
+    generateReportExport({ reportType: 'costos', format: 'xlsx', model, filters: {}, context }),
+    generateReportExport({ reportType: 'costos', format: 'pdf', model }),
+  ]);
+  const workbook = await loadWorkbook(excelReport);
+  const movements = workbook.getWorksheet('Movimientos');
+
+  assert.equal(summaryValue(workbook.getWorksheet('Resumen'), 'Gastos'), 0);
+  assert.equal(summaryValue(workbook.getWorksheet('Resumen'), 'Periodo'), 'Todo el historial');
+  assert.equal(movements.getCell('A4').value, 'Fecha');
+  assert.match(movements.getCell('A5').value, /No hay registros/);
+  assert.equal(pdfReport.buffer.subarray(0, 4).toString('ascii'), '%PDF');
+  assert.equal(excelReport.rowCount, 0);
+});
+
+test('harvest Excel lists each harvest and totals per crop in the base unit', async () => {
+  const report = await generateReportExport({
+    reportType: 'produccion',
+    format: 'xlsx',
+    rows: [
+      {
+        cultivo: 'Maíz', tipo_cultivo: 'Cereal', id_cultivo: 3, cantidad: '2', unidad: 'Bulto',
+        cantidad_unidad_base: '100', unidad_base: 'kg', fecha: '2026-05-10', precio_unitario: '90000',
+        ingreso: '180000', etapa: 'Cosecha',
+      },
+      {
+        cultivo: 'Maíz', tipo_cultivo: 'Cereal', id_cultivo: 3, cantidad: '50', unidad: 'kg',
+        cantidad_unidad_base: '50', unidad_base: 'kg', fecha: '2026-06-02', precio_unitario: '2000',
+        ingreso: '100000', etapa: 'Cosecha',
+      },
+    ],
+    filters: { fincaId: 1 },
+    context,
+  });
+  const workbook = await loadWorkbook(report);
+  const harvests = workbook.getWorksheet('Cosechas');
+  const crops = workbook.getWorksheet('Por cultivo');
+
+  assert.equal(harvests.getCell('A5').value.getUTCMonth(), 5);
+  assert.equal(harvests.getCell('H7').value.result, 150);
+  assert.equal(harvests.getCell('K7').value.result, 280000);
+  assert.equal(crops.getCell('C5').value, 2);
+  assert.equal(crops.getCell('D5').value, 150);
+  assert.equal(crops.getCell('D5').numFmt, '#,##0');
+  assert.equal(crops.getCell('G5').value, 1866.67);
+  assert.equal(summaryValue(workbook.getWorksheet('Resumen'), 'Producción total'), '150 kg');
+});
+
+test('worker payments Excel totals each worker once', async () => {
+  const report = await generateReportExport({
+    reportType: 'trabajador',
+    format: 'xlsx',
+    rows: [
+      { id: 4, nombre: 'Luisa', tipo_cultivo: 'Frutal', etapa: 'Siembra', total_costos: '300000', cultivos_asignados: 2, fuente: 'pagos' },
+      { id: 4, nombre: 'Luisa', tipo_cultivo: 'Frutal', etapa: 'Cosecha', total_costos: '100000', cultivos_asignados: 2, fuente: 'pagos' },
+      { id: 5, nombre: 'Andrés', tipo_cultivo: 'Cereal', etapa: null, total_costos: '0', cultivos_asignados: 1, fuente: 'pagos' },
+    ],
+    filters: { fincaId: 1 },
+    context,
+    fuente: 'pagos',
+  });
+  const workbook = await loadWorkbook(report);
+  const workers = workbook.getWorksheet('Por trabajador');
+
+  assert.equal(summaryValue(workbook.getWorksheet('Resumen'), 'Total pagado en mano de obra'), 400000);
+  assert.deepEqual([workers.getCell('A5').value, workers.getCell('B5').value, workers.getCell('D5').value], ['Luisa', 400000, 2]);
+  assert.equal(workers.getCell('C5').value, 1);
+  assert.equal(workers.getCell('A6').value, 'Andrés');
+  assert.equal(workbook.getWorksheet('Detalle').getCell('D7').value.result, 400000);
+});
+
+test('assignment worker Excel keeps registered costs and shared production', async () => {
+  const report = await generateReportExport({
+    reportType: 'trabajador',
+    format: 'xlsx',
+    rows: assignmentWorkerRows,
+    filters: { fincaId: 1 },
+    context,
+    fuente: 'asignaciones',
+  });
+  const workbook = await loadWorkbook(report);
+  const sheet = workbook.getWorksheet('Trabajadores');
+
+  assert.equal(workbook.getWorksheet('Resumen').getCell('A1').value, 'AgroGestión · Trabajadores y asignaciones');
+  assert.ok(headers(sheet).includes('Gastos registrados'));
+  assert.equal(sheet.getCell('G5').value, '120 kg (sin contar 1 cosechas sin conversión)');
+  assert.equal(sheet.getCell('H5').value, 50000);
+  assert.equal(sheet.getCell('H7').value.formula, 'SUBTOTAL(109,H5:H6)');
 });

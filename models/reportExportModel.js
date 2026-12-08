@@ -42,6 +42,40 @@ export async function getReportExportContext(userId, fincaId) {
   return result.rows[0];
 }
 
+const READABLE_FILTERS = [
+  ['cultivoId', 'Cultivo', 'SELECT nombre FROM cultivo WHERE idcultivo = $1'],
+  ['tipoCultivoId', 'Tipo de cultivo', 'SELECT nombre FROM tipos_cultivo WHERE idtipocultivo = $1'],
+  ['etapaId', 'Etapa', 'SELECT nombre_etapa FROM etapas WHERE idetapa = $1'],
+  ['estadoId', 'Estado del cultivo', 'SELECT nombre FROM estado_cultivo WHERE idestadocultivo = $1'],
+  ['categoriaId', 'Categoría de gasto', 'SELECT nombre FROM categoria_costo WHERE idcategoria = $1'],
+  ['subcategoriaId', 'Subcategoría de gasto', 'SELECT nombre FROM subcategoria_costo WHERE idsubcategoria = $1'],
+  [
+    'usuarioId',
+    'Trabajador',
+    "SELECT CONCAT_WS(' ', primer_nombre, primer_apellido) FROM usuario WHERE id_usuario = $1",
+  ],
+];
+
+// Convierte los filtros (que llegan como IDs) en frases que la dueña entienda,
+// por ejemplo "Cultivo: Café". Si una consulta falla se usa el número, para
+// que la exportación nunca se caiga por esto.
+export async function describeReportFilters(filters = {}) {
+  const labels = [];
+  for (const [key, label, query] of READABLE_FILTERS) {
+    const value = filters[key];
+    if (value == null || value === '') continue;
+    let name = null;
+    try {
+      const result = await pool.query(`${query} LIMIT 1`, [value]);
+      name = result.rows[0] ? Object.values(result.rows[0])[0] : null;
+    } catch {
+      name = null;
+    }
+    labels.push(`${label}: ${name || `n.º ${value}`}`);
+  }
+  return labels;
+}
+
 export async function recordReportExport({
   fincaId,
   reportType,

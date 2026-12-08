@@ -89,6 +89,9 @@ export async function postReportExport(req, res) {
 
     const filtros = normalizeExportFilters(req.body?.filtros);
     const context = await reportExportModel.getReportExportContext(userId, filtros.fincaId);
+    if (formato === 'xlsx') {
+      context.filtrosTexto = await reportExportModel.describeReportFilters(filtros);
+    }
     let report;
     if (tipo === 'costos' && ['xlsx', 'pdf'].includes(formato)) {
       const model = await buildReportModel(tipo, filtros, context);
